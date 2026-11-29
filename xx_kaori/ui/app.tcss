@@ -1,0 +1,171 @@
+/* XX Kaori layout. Colours/border type come from theme variables ($xk-*),
+   so switching themes re-styles everything instantly. */
+
+Screen {
+    background: $background;
+    color: $xk-text;
+    layout: vertical;
+}
+
+#topbar {
+    height: 1;
+    background: $xk-panel;
+    color: $xk-text;
+    padding: 0 1;
+}
+
+#body {
+    height: 1fr;
+}
+
+.pane {
+    border: $xk-border-type $xk-border;
+    border-title-color: $xk-muted;
+    border-title-style: bold;
+    background: $xk-surface;
+}
+
+.pane:focus-within {
+    border: $xk-border-type $xk-border-focus;
+    border-title-color: $xk-accent;
+}
+
+#guilds {
+    width: 24;
+}
+
+#channels {
+    width: 28;
+}
+
+#chat {
+    width: 1fr;
+}
+
+ListView {
+    background: $xk-surface;
+    height: 1fr;
+}
+
+ListView > ListItem {
+    background: $xk-surface;
+    color: $xk-muted;
+    padding: 0 1;
+}
+
+ListView > ListItem.-active {
+    color: $xk-text;
+    text-style: bold;
+}
+
+ListView > ListItem.-highlight {
+    background: $xk-selection-bg;
+    color: $xk-selection-fg;
+}
+
+ListView:focus > ListItem.-highlight {
+    background: $xk-selection-bg;
+    color: $xk-selection-fg;
+    text-style: bold;
+}
+
+ListItem.category {
+    color: $xk-muted;
+    text-style: italic;
+}
+
+ListItem.unread {
+    color: $xk-text;
+    text-style: bold;
+}
+
+ListItem.mention {
+    color: $error;
+    text-style: bold reverse;
+}
+
+#messages {
+    height: 1fr;
+    background: $xk-surface;
+    padding: 0 1;
+    overflow-x: hidden;
+    scrollbar-size-vertical: 1;
+}
+
+#composer {
+    height: 3;
+    border: $xk-border-type $xk-border;
+    background: $xk-surface;
+    color: $xk-text;
+    padding: 0 1;
+}
+
+#composer:focus {
+    border: $xk-border-type $xk-border-focus;
+}
+
+#composer > .input--placeholder {
+    color: $xk-muted;
+}
+
+#statusbar {
+    height: 1;
+    background: $xk-panel;
+    color: $xk-muted;
+    padding: 0 1;
+}
+
+/* ---- modal dialogs (help, pickers) ---- */
+HelpScreen, PickerScreen {
+    align: center middle;
+    background: $background 60%;
+}
+
+.dialog {
+    border: $xk-border-type $xk-border-focus;
+    background: $xk-panel;
+    color: $xk-text;
+    padding: 0 1;
+}
+
+#help-box {
+    width: 96;
+    max-width: 95%;
+    height: 85%;
+}
+
+#picker-box {
+    width: 90;
+    max-width: 95%;
+    height: auto;
+    max-height: 80%;
+}
+
+#picker-title {
+    color: $xk-accent;
+    padding: 0 0 1 0;
+}
+
+#picker-filter {
+    border: tall $xk-border;
+    background: $xk-surface;
+    margin-bottom: 1;
+}
+
+#picker-list {
+    height: auto;
+    max-height: 20;
+    background: $xk-surface;
+    border: none;
+}
+
+#picker-preview {
+    color: $xk-accent;
+    padding: 1 0 0 0;
+    height: auto;
+}
+
+Toast {
+    background: $xk-panel;
+    color: $xk-text;
+}

@@ -1,0 +1,126 @@
+# XX Kaori configuration.
+# Copy to ~/.config/xx-kaori/config.toml (or ./config.toml) and edit.
+# /theme, /font and /termfont write their changes back into this file.
+# Precedence: defaults < config.toml < .env < environment variables.
+
+[api]
+# All REST traffic is built from this URL (env: DISCORD_API_URL or API_BASE_URL).
+# Point it at any Discord-compatible server, e.g. a self-hosted Spacebar instance.
+base_url = "https://discord.com/api/v10"
+# Gateway websocket (env: DISCORD_GATEWAY_URL). Its host is the only other allowed host.
+gateway_url = "wss://gateway.discord.gg/?v=10&encoding=json"
+# Prefer putting the token in .env / DISCORD_TOKEN instead of here.
+token = ""
+# "Bot" for bot tokens, "Bearer" for OAuth2 tokens, "raw" for self-hosted servers.
+auth_scheme = "Bot"
+# GUILDS | GUILD_MESSAGES | DIRECT_MESSAGES | MESSAGE_CONTENT
+intents = 37377
+request_timeout = 15.0
+
+[privacy]
+# Must stay false. XX Kaori contains no telemetry; true is rejected at startup.
+telemetry_enabled = false
+
+[ui]
+theme = "black"            # black | blue | green | any custom theme below
+# Border style for all panels: round heavy double solid ascii dashed tall thick wide panel ...
+border = "round"
+message_limit = 50         # messages fetched per channel (1..100)
+log_file = ""              # local debug log; empty = no logging
+
+[fonts]
+# In-app typography (instant switch: F10 / Ctrl+O, /font <style>, /fonts to preview)
+#   default | mono-bold | nerd-glyphs | retro-ascii        env: XX_KAORI_FONT
+style = "default"
+# Font you want your terminal emulator to use. XX Kaori can't set it directly;
+# /termfont prints a snippet for your terminal, /termfont export writes it to
+# ~/.config/xx-kaori/terminal-fonts/, `xx-kaori --font-snippet kitty` prints it.
+family = "JetBrainsMono Nerd Font"
+size = 13
+terminal = "auto"          # auto | kitty | alacritty | foot | wezterm | ghostty | iterm2 | windows-terminal
+
+[symbols]
+guild = "◆"
+dm = "@"
+text_channel = "#"
+voice_channel = "♪"
+category = "▾"
+unread = "•"
+selected = "▶"
+online = "●"
+offline = "○"
+encrypted = "🔒"          # marker before [ENC:…] tags
+
+# Override any palette key of a built-in theme:
+#   background surface panel border border_focus accent text muted
+#   selection_bg selection_fg author self_author mention
+#   online idle dnd error warning success
+[themes.blue]
+accent = "#5ab4ff"
+
+# Or define a new theme based on a built-in one; cycle to it with F2 or /theme amber
+[themes.amber]
+base = "black"
+accent = "#ffb000"
+border_focus = "#ffb000"
+author = "#ffcc66"
+text = "#ffe8b3"
+
+# ---------------------------------------------------------------------------
+# «Terminal Nitro» — local, cosmetic perks. Only you see them; nothing is
+# billed or unlocked server-side. Changes made with /badge, /status, /banner
+# are saved to the local data file and override these values.
+[perks]
+# "TEXT:style" or { text = "...", style = "...", colour = "#hex" }
+# styles: static | blink | rainbow | pulse
+badges = ["NITRO:rainbow", "BOOST:pulse"]
+status = ":coffee: hacking in the terminal"
+animate = true                # F8 or /anim off to stop animation
+animation_interval = 0.35     # seconds per frame
+my_prefix = "»"               # shown before your own messages
+prefix = ""                   # shown before everyone else's
+colourful_nicks = true        # stable per-user colours
+divider = "─"                 # date divider character
+date_dividers = true
+banner = ""                   # ASCII banner at the top of each channel ("\n" for new lines)
+split_long = true             # >2000 chars -> sent as several messages
+max_long = 8000
+badges_in_chat = true
+
+[perks.nick_colours]          # username, display name or user id
+alice = "rainbow"
+echo = "gradient:#ff00cc:#3333ff"
+# "123456789012345678" = "#ffaa00"
+
+[emotes]
+style = "unicode"             # unicode | ascii  (:skull: -> 💀 or x_x)
+expand_on_send = true         # expand :shortcodes: before sending
+quick_reactions = [":fire:", ":skull:", ":joy:", ":thumbsup:", ":eyes:", ":heart:"]
+
+[emotes.custom]
+lgtm = "✅ LGTM"
+brb = "(brb ☕)"
+
+[emotes.stickers]
+duck = """
+  __
+<(o )___
+ ( ._> /
+  `---'"""
+
+[macros]                      # /m <name> [extra]; vars: {me} {channel} {guild} {time} {date} {extra}
+gm = "доброе утро, {channel}! :coffee:"
+afk = "{me} отошёл до {extra} :wave:"
+ship = "ship it :rocket: ({date} {time})"
+
+[notify]
+level = "mentions"            # all | mentions | off
+bell = true                   # terminal bell (\x07); F9 or /bell off
+flash = true                  # highlight channel + toast
+dm_always = true
+keywords = ["kaori"]
+
+[storage]
+# Bookmarks, local reactions, macros and perk overrides (JSON, chmod 600).
+# "" = ~/.local/share/xx-kaori/state.json, "none" = memory only. Env: XX_KAORI_DATA
+path = ""

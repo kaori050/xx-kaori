@@ -1,7 +1,9 @@
-"""Gateway (websocket) client: identify, heartbeat, resume, dispatch.
+"""Gateway (websocket) client for a user account: identify, heartbeat, resume,
+dispatch, presence updates and lazy member-list subscriptions.
 
-Connects only to Config.gateway_url.  ``resume_gateway_url`` sent by the
-server is ignored on purpose, because its host is not on the allowlist.
+Connects only to the gateway announced by API_BASE_URL (or an explicit
+DISCORD_GATEWAY_URL). ``resume_gateway_url`` sent by the server is ignored
+on purpose: its host is not on the allowlist.
 """
 
 from __future__ import annotations
@@ -10,39 +12,52 @@ import asyncio
 import json
 import logging
 import random
+import platform
 from typing import Any, Awaitable, Callable
 from urllib.parse import urlsplit
 
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed
 
+from .. import __version__
 from ..config import Config
 from ..privacy import GUARD, BlockedConnectionError
 
 log = logging.getLogger(__name__)
 
 # Opcodes
-DISPATCH, HEARTBEAT, IDENTIFY, RESUME = 0, 1, 2, 6
+DISPATCH, HEARTBEAT, IDENTIFY, PRESENCE_UPDATE, RESUME = 0, 1, 2, 3, 6
 RECONNECT, INVALID_SESSION, HELLO, HEARTBEAT_ACK = 7, 9, 10, 11
+LAZY_GUILD_REQUEST = 14  # user-account member sidebar subscription
 
+AUTH_FAILED = 4004
 # Close codes after which reconnecting is pointless.
-FATAL_CLOSE_CODES = {4004, 4010, 4011, 4012, 4013, 4014}
+FATAL_CLOSE_CODES = {AUTH_FAILED, 4010, 4011, 4012, 4013, 4014}
 
 DispatchHandler = Callable[[str, dict[str, Any]], Awaitable[None]]
 StatusHandler = Callable[[str], Awaitable[None]]
 
 
+class FatalGatewayError(RuntimeError):
+    def __init__(self, code: int | None, reason: str) -> None:
+        super().__init__(f"code {code}: {reason}")
+        self.code = code
+
+
 class GatewayClient:
-    def __init__(self, cfg: Config, on_dispatch: DispatchHandler, on_status: StatusHandler) -> None:
+    def __init__(self, cfg: Config, token: str, on_dispatch: DispatchHandler, on_status: StatusHandler) -> None:
         self.cfg = cfg
+        self.token = token
         self.on_dispatch = on_dispatch
         self.on_status = on_status
+        self.status = "online"
         self._ws: ClientConnection | None = None
         self._seq: int | None = None
         self._session_id: str | None = None
         self._ack_received = True
         self._stopped = False
         self._task: asyncio.Task[None] | None = None
+        self.fatal: FatalGatewayError | None = None
 
     # ------------------------------------------------------------- lifecycle
     def start(self) -> None:
@@ -51,13 +66,20 @@ class GatewayClient:
     async def stop(self) -> None:
         self._stopped = True
         if self._ws is not None:
-            await self._ws.close()
+            try:
+                await self._ws.close()
+            except Exception:
+                pass
         if self._task is not None:
             self._task.cancel()
             try:
                 await self._task
             except (asyncio.CancelledError, Exception):
                 pass
+
+    @property
+    def connected(self) -> bool:
+        return self._ws is not None
 
     async def _run_forever(self) -> None:
         backoff = 1.0
@@ -69,13 +91,14 @@ class GatewayClient:
                 await self.on_status(f"blocked: {exc}")
                 return
             except FatalGatewayError as exc:
-                await self.on_status(f"gateway closed: {exc}")
+                self.fatal = exc
+                await self.on_status("auth failed" if exc.code == AUTH_FAILED else f"gateway closed: {exc}")
                 return
             except asyncio.CancelledError:
                 raise
             except (OSError, ConnectionClosed, asyncio.TimeoutError) as exc:
                 log.warning("gateway connection lost: %r", exc)
-            except Exception as exc:  # handshake rejected, bad JSON, etc. — retry, never die silently
+            except Exception as exc:  # handshake rejected, bad frames, etc. — retry, never die silently
                 log.warning("gateway error: %r", exc)
                 await self.on_status(f"gateway error: {type(exc).__name__}")
             if self._stopped:
@@ -85,17 +108,21 @@ class GatewayClient:
             backoff = min(backoff * 2, 60.0)
 
     async def _connect_once(self) -> None:
-        host = (urlsplit(self.cfg.gateway_url).hostname or "").lower()
-        if host != self.cfg.gateway_host or (GUARD.installed and not GUARD.is_host_allowed(host)):
+        url = self.cfg.effective_gateway_url
+        host = (urlsplit(url).hostname or "").lower()
+        if not host:
+            raise BlockedConnectionError("no gateway URL (API_BASE_URL/gateway was not queried)")
+        if GUARD.installed and not GUARD.is_host_allowed(host):
             raise BlockedConnectionError(f"gateway host {host!r} not allowed")
         await self.on_status("connecting")
         async with connect(
-            self.cfg.gateway_url,
-            max_size=None,
+            url,
+            max_size=None,              # READY for a user account can be several MB
             proxy=None,                 # never route through env-configured proxies
             ping_interval=None,         # Discord uses its own heartbeat
-            user_agent_header="xx-kaori",
+            user_agent_header=f"xx-kaori/{__version__}",
             compression=None,
+            open_timeout=20,
         ) as ws:
             self._ws = ws
             heartbeat: asyncio.Task[None] | None = None
@@ -114,7 +141,7 @@ class GatewayClient:
                         self._seq = payload["s"]
 
                     if op == HELLO:
-                        interval = data["heartbeat_interval"] / 1000.0
+                        interval = float((data or {}).get("heartbeat_interval", 41250)) / 1000.0
                         heartbeat = asyncio.create_task(self._heartbeat(ws, interval))
                         await (self._resume(ws) if self._session_id else self._identify(ws))
                     elif op == HEARTBEAT_ACK:
@@ -131,12 +158,12 @@ class GatewayClient:
                     elif op == DISPATCH:
                         event = payload.get("t") or ""
                         if event == "READY":
-                            self._session_id = data.get("session_id")
+                            self._session_id = (data or {}).get("session_id")
                             await self.on_status("online")
                         elif event == "RESUMED":
                             await self.on_status("online")
                         try:
-                            await self.on_dispatch(event, data or {})
+                            await self.on_dispatch(event, data if isinstance(data, dict) else {})
                         except Exception:  # one bad event must not drop the connection
                             log.exception("dispatch handler failed for %s", event)
             finally:
@@ -145,30 +172,26 @@ class GatewayClient:
                 self._ws = None
             code = ws.close_code
             if code in FATAL_CLOSE_CODES:
-                raise FatalGatewayError(f"code {code}: {ws.close_reason or 'fatal'}")
+                raise FatalGatewayError(code, ws.close_reason or "fatal")
 
     # -------------------------------------------------------------- protocol
     async def _send(self, ws: ClientConnection, op: int, data: Any) -> None:
         await ws.send(json.dumps({"op": op, "d": data}))
 
+    def _presence(self) -> dict[str, Any]:
+        return {"status": self.status, "since": 0, "activities": [], "afk": False}
+
     async def _identify(self, ws: ClientConnection) -> None:
-        await self._send(
-            ws,
-            IDENTIFY,
-            {
-                "token": self.cfg.token,  # gateway takes the bare token, no scheme prefix
-                "intents": self.cfg.intents,
-                # Minimal, non-identifying connection properties.
-                "properties": {"os": "unknown", "browser": "xx-kaori", "device": "xx-kaori"},
-            },
-        )
+        await self._send(ws, IDENTIFY, {
+            "token": self.token,
+            # Honest, minimal properties: this is XX Kaori, not the official client.
+            "properties": {"os": platform.system() or "unknown", "browser": "xx-kaori", "device": "xx-kaori"},
+            "presence": self._presence(),
+            "compress": False,
+        })
 
     async def _resume(self, ws: ClientConnection) -> None:
-        await self._send(
-            ws,
-            RESUME,
-            {"token": self.cfg.token, "session_id": self._session_id, "seq": self._seq},
-        )
+        await self._send(ws, RESUME, {"token": self.token, "session_id": self._session_id, "seq": self._seq})
 
     async def _heartbeat(self, ws: ClientConnection, interval: float) -> None:
         self._ack_received = True
@@ -182,6 +205,23 @@ class GatewayClient:
             await self._send(ws, HEARTBEAT, self._seq)
             await asyncio.sleep(interval)
 
+    # -------------------------------------------------------------- commands
+    async def set_presence(self, status: str) -> bool:
+        self.status = status
+        if self._ws is None:
+            return False  # applied on next identify
+        await self._send(self._ws, PRESENCE_UPDATE, self._presence())
+        return True
 
-class FatalGatewayError(RuntimeError):
-    pass
+    async def subscribe_members(self, guild_id: str, channel_id: str, upto: int = 99) -> bool:
+        """Ask for the member sidebar of ``channel_id`` (GUILD_MEMBER_LIST_UPDATE comes back)."""
+        if self._ws is None:
+            return False
+        await self._send(self._ws, LAZY_GUILD_REQUEST, {
+            "guild_id": guild_id,
+            "typing": True,
+            "activities": True,
+            "threads": False,
+            "channels": {channel_id: [[0, upto]]},
+        })
+        return True

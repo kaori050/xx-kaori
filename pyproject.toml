@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "xx-kaori"
-version = "0.1.0"
-description = "Privacy-first terminal Discord client (TUI) with a configurable API_BASE_URL and zero telemetry"
+version = "0.3.0"
+description = "XX Kaori — your Discord account in the terminal (TUI for headless machines): configurable API_BASE_URL, zero telemetry"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

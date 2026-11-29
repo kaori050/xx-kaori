@@ -1,4 +1,4 @@
-from .backend import Backend, DemoBackend, DiscordBackend, Event
-from .rest import ApiError, RestClient
+from .backend import AuthError, Backend, DemoBackend, DiscordBackend, Event
+from .rest import ApiError, NetworkError, RestClient
 
-__all__ = ["ApiError", "Backend", "DemoBackend", "DiscordBackend", "Event", "RestClient"]
+__all__ = ["ApiError", "AuthError", "Backend", "DemoBackend", "DiscordBackend", "Event", "NetworkError", "RestClient"]

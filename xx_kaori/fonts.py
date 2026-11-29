@@ -124,8 +124,8 @@ FONT_STYLES: dict[str, FontStyle] = {
         "default",
         "clean: your config symbols, normal weight, boxed banners",
     ),
-    "mono-bold": FontStyle(
-        "mono-bold",
+    "bold-headers": FontStyle(
+        "bold-headers",
         "bold accent headings: UPPERCASE titles, bold timestamps, heavy dividers, block-letter banners",
         title_case="upper",
         bold_titles=True,
@@ -135,8 +135,8 @@ FONT_STYLES: dict[str, FontStyle] = {
         badge_format="{text}",
         saved_symbol="★",
     ),
-    "nerd-glyphs": FontStyle(
-        "nerd-glyphs",
+    "nerd-icons": FontStyle(
+        "nerd-icons",
         "Nerd Font icons for servers, channels, status and locks (terminal needs a Nerd Font)",
         symbols=NERD_SYMBOLS,
         saved_symbol="",        # nf-fa-star
@@ -160,9 +160,27 @@ FONT_STYLES: dict[str, FontStyle] = {
 FONT_ORDER = tuple(FONT_STYLES)
 
 
+CONSOLE_TERMS = {"linux", "vt100", "vt102", "vt220", "cons25", "dumb"}
+
+
+def console_mode_active(cfg, environ: Mapping[str, str] | None = None) -> bool:
+    """True on a bare Linux VT / serial console (no X11/Wayland): ASCII-only, 16 colours."""
+    if cfg.console_mode == "on":
+        return True
+    if cfg.console_mode == "off":
+        return False
+    env = os.environ if environ is None else environ
+    return env.get("TERM", "").lower() in CONSOLE_TERMS
+
+
+FONT_ALIASES = {"mono-bold": "bold-headers", "nerd-glyphs": "nerd-icons", "ascii": "retro-ascii"}
+
+
 def get_font_style(name: str) -> FontStyle:
+    key = name.strip().lower()
+    key = FONT_ALIASES.get(key, key)
     try:
-        return FONT_STYLES[name.strip().lower()]
+        return FONT_STYLES[key]
     except KeyError:
         raise ConfigError(f"unknown font style {name!r}; available: {', '.join(FONT_ORDER)}") from None
 

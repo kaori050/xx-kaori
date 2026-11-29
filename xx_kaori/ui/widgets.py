@@ -9,7 +9,10 @@ from textual.binding import Binding
 from textual.widgets import Input, Label, ListItem, RichLog, Static
 
 from ..config import Symbols
-from ..models import DM_GUILD_ID, Channel, Guild, Message
+from textual.containers import VerticalScroll
+from textual.message import Message as TMessage
+
+from ..models import DM_GUILD_ID, Channel, Guild, Member, Message
 from ..fonts import FontStyle
 from ..perks import Badge, render_badges
 from ..themes import Palette
@@ -71,7 +74,24 @@ class ChannelItem(ListItem):
 
 
 class MessageLog(RichLog):
-    """Scrollback for the active channel; all styling comes from ``renderer``."""
+    """Scrollback for the active channel; all styling comes from ``renderer``.
+
+    Scrolling to the very top (or pressing Home) asks the app for older history.
+    """
+
+    BINDINGS = [Binding("home", "older", "Older messages", show=False)]
+
+    class ReachedTop(TMessage):
+        pass
+
+    def action_older(self) -> None:
+        self.scroll_home(animate=False)
+        self.post_message(self.ReachedTop())
+
+    def watch_scroll_y(self, old: float, new: float) -> None:
+        super().watch_scroll_y(old, new)
+        if new <= 0 < old and self.virtual_size.height > self.size.height:
+            self.post_message(self.ReachedTop())
 
     def __init__(self, renderer: MessageRenderer, **kwargs) -> None:
         super().__init__(
@@ -123,7 +143,13 @@ class ComposerInput(Input):
     BINDINGS = [
         Binding("up", "history(-1)", "Previous", show=False),
         Binding("down", "history(1)", "Next", show=False),
+        Binding("escape", "cancel_mode", "Cancel reply/edit", show=False),
     ]
+
+    def action_cancel_mode(self) -> None:
+        cancel = getattr(self.app, "cancel_compose_mode", None)
+        if cancel is not None:
+            cancel()
     MAX_HISTORY = 100
 
     def __init__(self, **kwargs) -> None:
@@ -192,10 +218,65 @@ class TopBar(Static):
         self.update(t)
 
 
+class TypingBar(Static):
+    """One line under the messages: “Alice is typing…”."""
+
+    def show_typing(self, names: list[str], palette: Palette) -> None:
+        if not names:
+            self.update("")
+            return
+        if len(names) == 1:
+            text = f"{names[0]} is typing…"
+        elif len(names) <= 3:
+            text = f"{', '.join(names[:-1])} and {names[-1]} are typing…"
+        else:
+            text = "several people are typing…"
+        self.update(Text(text, style=f"italic {palette.muted}"))
+
+
+STATUS_ORDER = {"online": 0, "idle": 1, "dnd": 2, "offline": 3}
+
+
+class MemberList(VerticalScroll):
+    """Right sidebar: members grouped by Discord's sidebar groups (or by status)."""
+
+    def compose(self):
+        yield Static("", id="member-text")
+
+    def show_members(self, members: list[Member], palette: Palette, symbols: Symbols) -> None:
+        colours = {"online": palette.online, "idle": palette.idle, "dnd": palette.dnd, "offline": palette.muted}
+        t = Text()
+        groups: dict[str, list[Member]] = {}
+        if any(m.group for m in members):
+            for m in members:
+                groups.setdefault(m.group or "Members", []).append(m)
+        else:
+            for m in sorted(members, key=lambda m: (STATUS_ORDER.get(m.status, 9), m.display.lower())):
+                label = "Offline" if m.status == "offline" else "Online"
+                groups.setdefault(label, []).append(m)
+        for gname, items in groups.items():
+            t.append(f"{gname.upper()} — {len(items)}\n", style=f"bold {palette.muted}")
+            for m in items:
+                dot = symbols.offline if m.status == "offline" else symbols.online
+                t.append(f" {dot} ", style=colours.get(m.status, palette.muted))
+                name_style = palette.muted if m.status == "offline" else palette.text
+                t.append(m.display, style=name_style)
+                if m.user.bot:
+                    t.append(" BOT", style=f"bold {palette.accent}")
+                if m.status in ("idle", "dnd"):
+                    t.append(f" ({m.status})", style=palette.muted)
+                t.append("\n")
+            t.append("\n")
+        if not members:
+            t.append("no member list for this channel", style=f"italic {palette.muted}")
+        self.query_one("#member-text", Static).update(t)
+
+
 class StatusBar(Static):
-    def show(self, text: str, palette: Palette, hosts: list[str]) -> None:
+    def show(self, text: str, palette: Palette, hosts: list[str], strict: bool = True) -> None:
         t = Text()
         t.append("telemetry: OFF", style=f"bold {palette.success}")
+        t.append("  strict" if strict else "  strict: OFF", style=palette.success if strict else f"bold {palette.warning}")
         t.append(f"  net: {', '.join(hosts) or 'none (offline)'}", style=palette.muted)
         t.append("  │  ", style=palette.border)
         t.append(text, style=palette.muted)

@@ -7,17 +7,21 @@ Every network endpoint is derived from configuration; nothing is hardcoded
 without an override.  Keys accepted from env / .env:
 
     DISCORD_API_URL / API_BASE_URL   REST base, e.g. https://discord.com/api/v10
-    DISCORD_GATEWAY_URL              Gateway websocket URL
-    DISCORD_TOKEN                    Auth token
-    DISCORD_AUTH_SCHEME              "Bot" | "Bearer" | "raw"
-    DISCORD_INTENTS                  Gateway intents bitmask
+    DISCORD_GATEWAY_URL              Gateway websocket URL; "auto" (default) = ask
+                                     API_BASE_URL/gateway, so everything starts at API_BASE_URL
+    DISCORD_TOKEN                    account token (overrides the saved session; optional)
     TELEMETRY_ENABLED                must be false (anything else is rejected)
+    STRICT_API_ONLY                  true (default): socket-level allowlist = API_BASE_URL host
+                                     + the gateway host it announces. false: no socket guard
+                                     (still zero telemetry code)
     XX_KAORI_THEME                   black | blue | green
     XX_KAORI_CONFIG                  path to config.toml (default: ./config.toml, then
                                      ~/.config/xx-kaori/config.toml)
-    XX_KAORI_FONT                    in-app font style: default | mono-bold | nerd-glyphs | retro-ascii
+    XX_KAORI_FONT                    in-app font style: default | bold-headers | nerd-icons | retro-ascii
     XX_KAORI_DATA                    local state file (bookmarks, macros…), "none" = memory
     XX_KAORI_BELL                    true/false: terminal bell on mentions
+    XX_KAORI_SESSION                 session file (default ~/.local/share/xx-kaori/session.json)
+    XX_KAORI_CONSOLE                 auto | on | off — plain-TTY safe rendering
 """
 
 from __future__ import annotations
@@ -30,12 +34,9 @@ from typing import Any, Mapping
 from urllib.parse import urlsplit
 
 DEFAULT_API_BASE_URL = "https://discord.com/api/v10"
-DEFAULT_GATEWAY_URL = "wss://gateway.discord.gg/?v=10&encoding=json"
-
-# GUILDS | GUILD_MESSAGES | DIRECT_MESSAGES | MESSAGE_CONTENT
-DEFAULT_INTENTS = (1 << 0) | (1 << 9) | (1 << 12) | (1 << 15)
-
-VALID_AUTH_SCHEMES = ("Bot", "Bearer", "raw")
+DEFAULT_GATEWAY_URL = "auto"
+GATEWAY_QUERY = "v=10&encoding=json"
+CONSOLE_MODES = ("auto", "on", "off")
 VALID_BORDERS = (
     "ascii", "blank", "dashed", "double", "heavy", "hidden", "hkey", "inner",
     "outer", "panel", "round", "solid", "tall", "thick", "vkey", "wide",
@@ -67,10 +68,11 @@ class Symbols:
 class Config:
     api_base_url: str = DEFAULT_API_BASE_URL
     gateway_url: str = DEFAULT_GATEWAY_URL
-    token: str = ""
-    auth_scheme: str = "Bot"
-    intents: int = DEFAULT_INTENTS
+    token: str = ""            # explicit override; normally the saved session is used
     telemetry_enabled: bool = False
+    strict_api_only: bool = True
+    session_file: str = ""     # "" = default location, "none" = never save the session
+    console_mode: str = "auto"
     theme: str = "black"
     border: str = "round"
     message_limit: int = 50
@@ -94,6 +96,8 @@ class Config:
     source_files: list[str] = field(default_factory=list)
     # config.toml that /theme, /font, /termfont write back to ("" = don't persist)
     config_path: str = ""
+    # Gateway URL announced by API_BASE_URL/gateway (set at runtime when gateway_url="auto")
+    discovered_gateway_url: str = ""
 
     # ------------------------------------------------------------------ helpers
     @property
@@ -101,20 +105,21 @@ class Config:
         return (urlsplit(self.api_base_url).hostname or "").lower()
 
     @property
+    def gateway_auto(self) -> bool:
+        return self.gateway_url.strip().lower() == "auto"
+
+    @property
+    def effective_gateway_url(self) -> str:
+        return self.discovered_gateway_url if self.gateway_auto else self.gateway_url
+
+    @property
     def gateway_host(self) -> str:
-        return (urlsplit(self.gateway_url).hostname or "").lower()
+        return (urlsplit(self.effective_gateway_url).hostname or "").lower()
 
     @property
     def allowed_hosts(self) -> frozenset[str]:
-        """The only hosts the process is allowed to contact."""
+        """The only hosts the process is allowed to contact (API + its gateway)."""
         return frozenset(h for h in (self.api_host, self.gateway_host) if h)
-
-    def auth_header(self) -> str:
-        if not self.token:
-            return ""
-        if self.auth_scheme == "raw":
-            return self.token
-        return f"{self.auth_scheme} {self.token}"
 
     def validate(self) -> None:
         if self.telemetry_enabled:
@@ -122,19 +127,17 @@ class Config:
                 "TELEMETRY_ENABLED=true is not supported: XX Kaori ships with no "
                 "telemetry, analytics or crash reporting. Set TELEMETRY_ENABLED=false."
             )
-        for name, url, schemes in (
-            ("API_BASE_URL", self.api_base_url, ("http", "https")),
-            ("DISCORD_GATEWAY_URL", self.gateway_url, ("ws", "wss")),
-        ):
+        checks = [("API_BASE_URL", self.api_base_url, ("http", "https"))]
+        if not self.gateway_auto:
+            checks.append(("DISCORD_GATEWAY_URL", self.gateway_url, ("ws", "wss")))
+        for name, url, schemes in checks:
             parts = urlsplit(url)
             if parts.scheme not in schemes or not parts.hostname:
                 raise ConfigError(
                     f"{name}={url!r} is invalid; expected scheme {'/'.join(schemes)} and a host"
                 )
-        if self.auth_scheme not in VALID_AUTH_SCHEMES:
-            raise ConfigError(
-                f"auth_scheme={self.auth_scheme!r}; expected one of {VALID_AUTH_SCHEMES}"
-            )
+        if self.console_mode not in CONSOLE_MODES:
+            raise ConfigError(f"console_mode={self.console_mode!r}; expected one of {CONSOLE_MODES}")
         if self.border not in VALID_BORDERS:
             raise ConfigError(f"border={self.border!r}; expected one of {VALID_BORDERS}")
         if not 1 <= self.message_limit <= 100:
@@ -184,10 +187,6 @@ def _apply_toml(cfg: Config, data: Mapping[str, Any]) -> None:
         cfg.gateway_url = str(api["gateway_url"])
     if "token" in api:
         cfg.token = str(api["token"])
-    if "auth_scheme" in api:
-        cfg.auth_scheme = str(api["auth_scheme"])
-    if "intents" in api:
-        cfg.intents = int(api["intents"])
     if "request_timeout" in api:
         cfg.request_timeout = float(api["request_timeout"])
 
@@ -196,6 +195,10 @@ def _apply_toml(cfg: Config, data: Mapping[str, Any]) -> None:
         cfg.telemetry_enabled = parse_bool(privacy["telemetry_enabled"], "telemetry_enabled")
     if "TELEMETRY_ENABLED" in data:
         cfg.telemetry_enabled = parse_bool(data["TELEMETRY_ENABLED"], "TELEMETRY_ENABLED")
+    if "strict_api_only" in privacy:
+        cfg.strict_api_only = parse_bool(privacy["strict_api_only"], "strict_api_only")
+    if "STRICT_API_ONLY" in data:
+        cfg.strict_api_only = parse_bool(data["STRICT_API_ONLY"], "STRICT_API_ONLY")
 
     ui = data.get("ui", {})
     if "theme" in ui:
@@ -206,6 +209,8 @@ def _apply_toml(cfg: Config, data: Mapping[str, Any]) -> None:
         cfg.message_limit = int(ui["message_limit"])
     if "log_file" in ui:
         cfg.log_file = str(ui["log_file"])
+    if "console_mode" in ui:
+        cfg.console_mode = str(ui["console_mode"])
 
     for key, value in data.get("symbols", {}).items():
         if not hasattr(cfg.symbols, key):
@@ -235,6 +240,8 @@ def _apply_toml(cfg: Config, data: Mapping[str, Any]) -> None:
     storage = data.get("storage", {})
     if "path" in storage:
         cfg.data_file = str(storage["path"])
+    if "session" in storage:
+        cfg.session_file = str(storage["session"])
 
     for theme_name, palette in data.get("themes", {}).items():
         if not isinstance(palette, Mapping):
@@ -254,12 +261,14 @@ def _apply_env(cfg: Config, env: Mapping[str, str]) -> None:
         cfg.gateway_url = env["DISCORD_GATEWAY_URL"]
     if env.get("DISCORD_TOKEN"):
         cfg.token = env["DISCORD_TOKEN"]
-    if env.get("DISCORD_AUTH_SCHEME"):
-        cfg.auth_scheme = env["DISCORD_AUTH_SCHEME"]
-    if env.get("DISCORD_INTENTS"):
-        cfg.intents = int(env["DISCORD_INTENTS"])
     if "TELEMETRY_ENABLED" in env:
         cfg.telemetry_enabled = parse_bool(env["TELEMETRY_ENABLED"], "TELEMETRY_ENABLED")
+    if "STRICT_API_ONLY" in env:
+        cfg.strict_api_only = parse_bool(env["STRICT_API_ONLY"], "STRICT_API_ONLY")
+    if env.get("XX_KAORI_SESSION"):
+        cfg.session_file = env["XX_KAORI_SESSION"]
+    if env.get("XX_KAORI_CONSOLE"):
+        cfg.console_mode = env["XX_KAORI_CONSOLE"]
     if env.get("XX_KAORI_THEME"):
         cfg.theme = env["XX_KAORI_THEME"]
     if env.get("XX_KAORI_BORDER"):

@@ -42,6 +42,22 @@ Screen {
     width: 1fr;
 }
 
+#members {
+    width: 28;
+}
+
+MemberList {
+    background: $xk-surface;
+    padding: 0 1;
+    scrollbar-size-vertical: 1;
+}
+
+#typing {
+    height: 1;
+    padding: 0 1;
+    background: $xk-surface;
+}
+
 ListView {
     background: $xk-surface;
     height: 1fr;
@@ -168,4 +184,75 @@ HelpScreen, PickerScreen {
 Toast {
     background: $xk-panel;
     color: $xk-text;
+}
+
+/* ---- login screen ---- */
+LoginScreen {
+    align: center middle;
+    background: $background;
+}
+
+#login-root {
+    align: center top;
+}
+
+#login-box {
+    width: 100;
+    max-width: 98%;
+    height: auto;
+    margin: 1 0;
+    padding: 1 2;
+}
+
+#login-title {
+    color: $xk-accent;
+}
+
+#login-api, #login-hint {
+    color: $xk-muted;
+}
+
+#login-warning {
+    color: $warning;
+    margin: 1 0;
+}
+
+.login-h {
+    margin-top: 1;
+    color: $xk-text;
+}
+
+.login-row {
+    height: auto;
+}
+
+#login-mfa-row {
+    display: none;  /* shown when Discord asks for a 2FA code */
+}
+
+.login-row Input {
+    width: 1fr;
+    border: tall $xk-border;
+    background: $xk-surface;
+}
+
+.login-row Input:focus {
+    border: tall $xk-border-focus;
+}
+
+.login-row Button {
+    margin-left: 1;
+    min-width: 12;
+}
+
+#login-saved {
+    height: auto;
+    max-height: 8;
+    background: $xk-surface;
+    border: tall $xk-border;
+}
+
+#login-status {
+    margin-top: 1;
+    height: auto;
 }

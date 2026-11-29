@@ -9,15 +9,17 @@ from xx_kaori.config_writer import set_value
 
 
 def test_all_styles_and_cycle():
-    assert list(fonts.FONT_ORDER) == ["default", "mono-bold", "nerd-glyphs", "retro-ascii"]
+    assert list(fonts.FONT_ORDER) == ["default", "bold-headers", "nerd-icons", "retro-ascii"]
     seen, cur = [], "default"
     for _ in range(4):
         cur = fonts.next_font_style(cur)
         seen.append(cur)
-    assert seen == ["mono-bold", "nerd-glyphs", "retro-ascii", "default"]
+    assert seen == ["bold-headers", "nerd-icons", "retro-ascii", "default"]
     with pytest.raises(ConfigError):
         fonts.get_font_style("comic-sans")
-    assert fonts.get_font_style(" Mono-Bold ").name == "mono-bold"
+    assert fonts.get_font_style(" Bold-Headers ").name == "bold-headers"
+    assert fonts.get_font_style("mono-bold").name == "bold-headers"      # old names still work
+    assert fonts.get_font_style("nerd-glyphs").name == "nerd-icons"
 
 
 def test_style_symbols_and_titles():
@@ -27,8 +29,8 @@ def test_style_symbols_and_titles():
     assert sym.text_channel == "#" and sym.encrypted == "[x]"
     assert all(ord(c) < 128 for c in (sym.guild + sym.dm + sym.unread + sym.online + sym.offline))
     assert retro.title("dm") == "D M"
-    assert fonts.get_font_style("mono-bold").title("servers") == "SERVERS"
-    nerd = fonts.get_font_style("nerd-glyphs").apply_symbols(base)
+    assert fonts.get_font_style("bold-headers").title("servers") == "SERVERS"
+    nerd = fonts.get_font_style("nerd-icons").apply_symbols(base)
     assert nerd.guild == "" and nerd.encrypted == ""
     assert fonts.get_font_style("default").apply_symbols(base) == base
 
@@ -90,13 +92,13 @@ def test_config_writer_preserves_comments(tmp_path):
     set_value(p, "ui", "theme", "green")
     set_value(p, "fonts", "style", "retro-ascii")
     set_value(p, "fonts", "size", 15.0)
-    set_value(p, "api", "intents", 513)
+    set_value(p, "api", "request_timeout_ms", 513)
     text = p.read_text()
     assert "# top comment" in text and "# inline" in text
     data = tomllib.loads(text)
     assert data["ui"] == {"theme": "green", "border": "round"}
     assert data["fonts"] == {"style": "retro-ascii", "size": 15.0}
-    assert data["api"]["intents"] == 513
+    assert data["api"]["request_timeout_ms"] == 513
     with pytest.raises(ConfigError):
         set_value(p, "ui]\nevil", "x", "y")
 
@@ -109,13 +111,13 @@ def test_config_writer_creates_file(tmp_path):
 
 def test_load_config_fonts_section_and_env(tmp_path):
     cfg_file = tmp_path / "config.toml"
-    cfg_file.write_text('[fonts]\nstyle = "nerd-glyphs"\nfamily = "Hack Nerd Font"\nsize = 11\nterminal = "foot"\n')
+    cfg_file.write_text('[fonts]\nstyle = "nerd-icons"\nfamily = "Hack Nerd Font"\nsize = 11\nterminal = "foot"\n')
     cfg = load_config(cfg_file, tmp_path / "none.env", environ={})
     assert (cfg.font_style, cfg.terminal_font_family, cfg.terminal_font_size, cfg.terminal) == \
-        ("nerd-glyphs", "Hack Nerd Font", 11.0, "foot")
+        ("nerd-icons", "Hack Nerd Font", 11.0, "foot")
     assert cfg.config_path == str(cfg_file)
-    cfg = load_config(cfg_file, tmp_path / "none.env", environ={"XX_KAORI_FONT": "mono-bold"})
-    assert cfg.font_style == "mono-bold"
+    cfg = load_config(cfg_file, tmp_path / "none.env", environ={"XX_KAORI_FONT": "bold-headers"})
+    assert cfg.font_style == "bold-headers"
 
 
 def test_default_config_location_is_xdg(tmp_path, monkeypatch):
@@ -136,5 +138,5 @@ def test_invalid_toml_is_a_config_error(tmp_path):
         load_config(p, tmp_path / "none.env", environ={})
     with pytest.raises(ConfigError):
         load_config(tmp_path / "missing.toml", environ={})
-    with pytest.raises(ConfigError, match="environment"):
-        load_config(environ={"DISCORD_INTENTS": "lots"}, env_path=tmp_path / "none.env")
+    with pytest.raises(ConfigError, match="STRICT_API_ONLY"):
+        load_config(environ={"STRICT_API_ONLY": "maybe"}, env_path=tmp_path / "none.env")

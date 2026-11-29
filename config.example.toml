@@ -4,22 +4,23 @@
 # Precedence: defaults < config.toml < .env < environment variables.
 
 [api]
-# All REST traffic is built from this URL (env: DISCORD_API_URL or API_BASE_URL).
-# Point it at any Discord-compatible server, e.g. a self-hosted Spacebar instance.
+# Every request starts here (env: DISCORD_API_URL or API_BASE_URL). Point it at any
+# Discord-compatible server (e.g. a self-hosted Spacebar instance) to use that instead.
 base_url = "https://discord.com/api/v10"
-# Gateway websocket (env: DISCORD_GATEWAY_URL). Its host is the only other allowed host.
-gateway_url = "wss://gateway.discord.gg/?v=10&encoding=json"
-# Prefer putting the token in .env / DISCORD_TOKEN instead of here.
+# Gateway websocket (env: DISCORD_GATEWAY_URL). "auto" = ask base_url + "/gateway",
+# so API_BASE_URL stays the single root. Or set an explicit wss:// URL.
+gateway_url = "auto"
+# You normally log in on the login screen (session saved with 0600 permissions).
+# A token here / in DISCORD_TOKEN overrides the saved session — avoid storing it in plain files.
 token = ""
-# "Bot" for bot tokens, "Bearer" for OAuth2 tokens, "raw" for self-hosted servers.
-auth_scheme = "Bot"
-# GUILDS | GUILD_MESSAGES | DIRECT_MESSAGES | MESSAGE_CONTENT
-intents = 37377
 request_timeout = 15.0
 
 [privacy]
 # Must stay false. XX Kaori contains no telemetry; true is rejected at startup.
 telemetry_enabled = false
+# true: socket-level allowlist — only the API_BASE_URL host and the gateway host it
+# announces can be contacted (env: STRICT_API_ONLY). false: no socket guard.
+strict_api_only = true
 
 [ui]
 theme = "black"            # black | blue | green | any custom theme below
@@ -27,10 +28,13 @@ theme = "black"            # black | blue | green | any custom theme below
 border = "round"
 message_limit = 50         # messages fetched per channel (1..100)
 log_file = ""              # local debug log; empty = no logging
+# Plain Linux VT / serial console (no X11/Wayland): ASCII symbols, no animation.
+# auto = when TERM=linux/vt100/…   (env: XX_KAORI_CONSOLE)
+console_mode = "auto"
 
 [fonts]
 # In-app typography (instant switch: F10 / Ctrl+O, /font <style>, /fonts to preview)
-#   default | mono-bold | nerd-glyphs | retro-ascii        env: XX_KAORI_FONT
+#   default | bold-headers | nerd-icons | retro-ascii        env: XX_KAORI_FONT
 style = "default"
 # Font you want your terminal emulator to use. XX Kaori can't set it directly;
 # /termfont prints a snippet for your terminal, /termfont export writes it to
@@ -124,3 +128,5 @@ keywords = ["kaori"]
 # Bookmarks, local reactions, macros and perk overrides (JSON, chmod 600).
 # "" = ~/.local/share/xx-kaori/state.json, "none" = memory only. Env: XX_KAORI_DATA
 path = ""
+# Saved login sessions (tokens!). Dir 0700, file 0600. "none" = never save. Env: XX_KAORI_SESSION
+session = ""

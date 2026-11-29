@@ -160,7 +160,7 @@ async def test_nitro_and_productivity_features(tmp_path):
             await submit("/save 2 remember this")
             assert len(store.bookmarks) == 1 and store.bookmarks[0].note == "remember this"
             target = app.nth_message(1)
-            await submit("/react skull")
+            await submit("/lreact skull")
             assert store.reactions(target.id) == ["💀"]
             assert "⟨💀⟩" in rendered() and "★" in rendered()
 
@@ -194,12 +194,14 @@ async def test_nitro_and_productivity_features(tmp_path):
             # Ctrl+K picker -> action picker -> react
             await pilot.press("ctrl+k")
             assert isinstance(app.screen, PickerScreen)
-            await pilot.press("enter")          # newest message
+            await pilot.press("enter")          # newest message (Alice's mention — not ours)
             await pilot.pause(0.05)
-            await pilot.press("down", "enter")  # first quick reaction (🔥)
-            await pilot.pause(0.05)
+            labels = [o[0] for o in app.screen.items]
+            assert labels[0] == "↩ Reply" and not any("Edit" in l for l in labels)
+            await pilot.press("down", "enter")  # "React 🔥 on Discord"
+            await pilot.pause(0.2)
             newest = app.messages["111"][-1]
-            assert "🔥" in store.reactions(newest.id)
+            assert any(r.emoji == "🔥" and r.me and r.count == 1 for r in newest.reactions)
 
             await submit("/go general")
             app.save_screenshot("features.svg", path=str(tmp_path))
@@ -225,12 +227,12 @@ async def test_font_switching_and_persistence(tmp_path):
             await pilot.pause(0.3)
             assert app.typo.name == "default"
             await pilot.press("f10")
-            assert app.typo.name == "mono-bold"
+            assert app.typo.name == "bold-headers"
             assert app.query_one("#guilds").border_title == "SERVERS"
             rendered = "\n".join(l.text for l in app.query_one(ML).lines)
             assert "█" in rendered  # pixel-font banner
             await pilot.press("ctrl+o")
-            assert app.typo.name == "nerd-glyphs"
+            assert app.typo.name == "nerd-icons"
             assert app.query(CI).first().channel and "" in str(
                 [i for i in app.query(CI) if i.channel.name == "general"][0]._label.render())
             app.query_one("#composer", Input).value = "/font retro-ascii"
@@ -277,7 +279,7 @@ async def test_modals_layout_history_and_empty_guilds():
             await pilot.pause(0.3)
             assert app.active_guild == "@me"  # falls back to DMs instead of an empty screen
             log = "\n".join(l.text for l in app.query_one(MessageLog).lines)
-            assert "no servers yet" in log
+            assert "isn't in any server" in log
 
             # F1 toggles help instead of stacking; Ctrl+K inside a dialog is ignored
             await pilot.press("f1")
@@ -335,7 +337,7 @@ async def test_theme_font_and_events_while_dialog_open():
             assert isinstance(app.screen, HelpScreen)
             await pilot.press("f2", "f10", "f8", "f9")
             await pilot.pause(0.8)  # animation ticks while the dialog is open
-            assert app.theme_name == "blue" and app.typo.name == "mono-bold"
+            assert app.theme_name == "blue" and app.typo.name == "bold-headers"
             assert app.main.query_one("#guilds").border_title == "SERVERS"
             await app.backend._mention("111")  # live mention arrives behind the dialog
             assert "111" in app.mentions

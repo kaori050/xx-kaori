@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -17,12 +18,14 @@ from textual.screen import ModalScreen
 from textual.widgets import Input, ListView
 
 from .. import fonts
+from ..fonts import console_mode_active
+from ..auth import SessionStore, remote_logout
 from ..config import Config, ConfigError
 from ..config_writer import set_value
 from ..emotes import EmoteBook
 from ..funcrypt import CipherSession, FunCryptError, mask_key, parse_spec
-from ..models import DM_GUILD_ID, Channel, Guild, Message, User, sort_channels
-from ..net.backend import Backend, Event
+from ..models import DM_GUILD_ID, Channel, Guild, Member, Message, Profile, Reaction, User, sort_channels
+from ..net.backend import AuthError, Backend, DiscordBackend, Event
 from ..notify import LEVELS, Notifier
 from ..perks import BADGE_STYLES, DISCORD_LIMIT, Badge, PerkSettings, parse_badge, split_message
 from ..privacy import GUARD
@@ -30,17 +33,23 @@ from ..search import parse_query, search_channels, search_messages, snippet
 from ..store import Store
 from ..themes import THEME_ORDER, THEME_PREFIX, Palette, build_palettes, css_variables, next_theme, to_textual_theme
 from .render import MessageRenderer
+from .login import LoginScreen
 from .screens import HelpScreen, PickerScreen
-from .widgets import ChannelItem, ComposerInput, GuildItem, MessageLog, StatusBar, TopBar
+from .widgets import ChannelItem, ComposerInput, GuildItem, MemberList, MessageLog, StatusBar, TopBar, TypingBar
 
 log = logging.getLogger(__name__)
 
 HINT = (
-    "F1 help · Ctrl+K message actions · Ctrl+F find · Ctrl+P go to channel · Ctrl+B saved · "
-    "F3 macros · F4 stickers · F2 theme · F10 font · F9 bell"
+    "F1 help · Ctrl+K message (reply/edit/delete/react) · Ctrl+U members · Ctrl+P go to · Ctrl+F find · "
+    "F12 account · F2 theme · F10 font"
 )
+PRESENCE_CHOICES = ("online", "idle", "dnd", "invisible")
+TYPING_SHOW_SECONDS = 9.0
+TYPING_SEND_EVERY = 8.0
+MEMBERS_MIN_WIDTH = 120  # hide the member list below this
 # Bindings that stay active while a dialog is open; everything else is ignored there.
 MODAL_SAFE_ACTIONS = {"quit", "help", "cycle_theme", "set_theme", "cycle_font", "toggle_anim", "toggle_bell"}
+LOGIN_SAFE_ACTIONS = {"quit", "cycle_theme", "set_theme", "cycle_font"}
 NARROW_WIDTH = 100     # hide the server column below this
 TINY_WIDTH = 70        # hide the channel column too
 DEFAULT_QUICK_REACTIONS = [":fire:", ":skull:", ":joy:", ":thumbsup:", ":eyes:", ":heart:"]
@@ -70,16 +79,30 @@ class KaoriApp(App[None]):
         Binding("ctrl+f", "find_prompt", "Find", show=False, priority=True),
         Binding("ctrl+p", "goto_channel", "Go to", show=False, priority=True),
         Binding("ctrl+b", "saved", "Saved", show=False, priority=True),
+        Binding("ctrl+u", "toggle_members", "Members", show=False, priority=True),
+        Binding("f12", "account", "Account", show=False, priority=True),
         Binding("ctrl+g", "focus('guild-list')", "Servers", show=False, priority=True),
         Binding("ctrl+l", "focus('channel-list')", "Channels", show=False, priority=True),
         Binding("ctrl+e", "focus('composer')", "Input", show=False, priority=True),
         Binding("ctrl+q", "quit", "Quit", priority=True),
     ]
 
-    def __init__(self, cfg: Config, backend: Backend, store: Store | None = None) -> None:
+    def __init__(
+        self,
+        cfg: Config,
+        backend: Backend | None = None,
+        store: Store | None = None,
+        sessions: SessionStore | None = None,
+        backend_factory=None,
+    ) -> None:
+        """``backend`` given -> use it (demo/tests). Otherwise log in to an account:
+        DISCORD_TOKEN / [api].token, else the saved session, else the login screen."""
         self.cfg = cfg
-        self.backend = backend
+        self.backend: Backend | None = backend
+        self.backend_factory = backend_factory or (lambda token: DiscordBackend(cfg, token))
+        self.sessions = sessions if sessions is not None else SessionStore(None)
         self.offline = bool(getattr(backend, "offline", False))
+        self.token: str | None = None
         self.store = store if store is not None else Store(None)
         self.store.on_error = lambda msg: self.notify(msg, severity="error", timeout=8)
         self.palettes: dict[str, Palette] = build_palettes(cfg.theme_overrides)
@@ -93,6 +116,12 @@ class KaoriApp(App[None]):
         self.emotes = EmoteBook.from_config(cfg.emotes)
         self.notifier = Notifier.from_config(cfg.notify)
         self._apply_stored_preferences()
+        self.console = console_mode_active(cfg)
+        if self.console:  # plain Linux VT / no-GUI console: ASCII-safe, calm rendering
+            if cfg.font_style in ("default", "nerd-icons"):
+                cfg.font_style = "retro-ascii"
+            self.emotes.style = "ascii"
+            self.perks.animate = False
         self.typo = fonts.get_font_style(cfg.font_style)
         self.symbols = self.typo.apply_symbols(cfg.symbols)
         self.quick_reactions = [
@@ -105,6 +134,7 @@ class KaoriApp(App[None]):
         self.theme = THEME_PREFIX + self.theme_name
 
         self.me: User | None = None
+        self.profile: Profile | None = None
         self.status = "starting"
         self.guilds: list[Guild] = []
         self.channels: dict[str, list[Channel]] = {}
@@ -118,6 +148,14 @@ class KaoriApp(App[None]):
         self.active_guild: str | None = None
         self.active_channel: Channel | None = None
         self.frame = 0
+        self.reply_to: Message | None = None
+        self.editing: Message | None = None
+        self.typing_now: dict[str, dict[str, tuple[str, float]]] = {}  # channel -> user -> (name, until)
+        self._last_typing_sent = 0.0
+        self.history_done: set[str] = set()
+        self._loading_older = False
+        self.show_members = True
+        self.member_lists: dict[str, list[Member]] = {}  # channel id -> members
 
         self.cipher = CipherSession(on_change=self._on_cipher_change)
         self._known_keys: tuple[str, ...] = ()
@@ -129,6 +167,7 @@ class KaoriApp(App[None]):
             reactions=self.store.reactions,
             is_saved=self.store.is_bookmarked,
             names=lambda uid: self.users[uid].display if uid in self.users else None,
+            channel_names=lambda cid: self.channel_index[cid].label if cid in self.channel_index else None,
             lock_symbol=self.symbols.encrypted,
             badges=self.perks.badges,
             typo=self.typo,
@@ -234,12 +273,18 @@ class KaoriApp(App[None]):
     def on_resize(self, event) -> None:
         if not self.ui_ready:
             return
-        width = event.size.width
+        self._apply_layout(event.size.width)
+
+    def _apply_layout(self, width: int | None = None) -> None:
+        width = width if width is not None else self.size.width
         self.main.query_one("#guilds").display = width >= NARROW_WIDTH
         self.main.query_one("#channels").display = width >= TINY_WIDTH
+        self.main.query_one("#members").display = self.show_members and width >= MEMBERS_MIN_WIDTH
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         # Global shortcuts must not stack dialogs (e.g. Ctrl+K inside a picker).
+        if isinstance(self.screen, LoginScreen):
+            return action in LOGIN_SAFE_ACTIONS
         if isinstance(self.screen, ModalScreen) and action not in MODAL_SAFE_ACTIONS:
             return False
         return True
@@ -275,17 +320,76 @@ class KaoriApp(App[None]):
             with Vertical(id="chat", classes="pane") as chat:
                 chat.border_title = "Messages"
                 yield MessageLog(self.renderer, id="messages")
+                yield TypingBar(id="typing")
                 yield ComposerInput(placeholder="Message… (F1 / /help for commands)", id="composer")
+            with Vertical(id="members", classes="pane") as members:
+                members.border_title = "Members"
+                yield MemberList(id="member-list")
         yield StatusBar(id="statusbar")
 
     def on_mount(self) -> None:
         self._refresh_titles()
         self._refresh_bars()
         self.set_interval(self.perks.animation_interval, self._tick)
+        self.set_interval(1.0, self._expire_typing)
+        self._apply_layout()
         self.main.query_one("#composer", Input).focus()
         if self.store.load_error:
             self.log_view.system(self.store.load_error, error=True)
+        if self.backend is not None:
+            self.startup()
+            return
+        token = self.cfg.token or (self.sessions.current.token if self.sessions.current else "")
+        if token:
+            self.connect(token)
+        else:
+            self.show_login()
+
+    # ------------------------------------------------------------- account lifecycle
+    def show_login(self, notice: str = "") -> None:
+        self.status = "logged out"
+        self._refresh_bars()
+        self.push_screen(LoginScreen(self.cfg, self.sessions, notice), self._logged_in)
+
+    def _logged_in(self, result: tuple[Profile, str] | None) -> None:
+        if result is None:
+            return
+        _profile, token = result
+        self.connect(token)
+
+    def connect(self, token: str) -> None:
+        self.token = token
+        try:
+            self.backend = self.backend_factory(token)
+        except ValueError as exc:
+            self.show_login(str(exc))
+            return
+        self.offline = bool(getattr(self.backend, "offline", False))
         self.startup()
+
+    async def disconnect(self) -> None:
+        backend, self.backend = self.backend, None
+        if backend is not None:
+            try:
+                await backend.stop()
+            except Exception:
+                log.exception("backend stop failed")
+        self._reset_state()
+        await self.main.query_one("#guild-list", ListView).clear()
+        await self.main.query_one("#channel-list", ListView).clear()
+        self.log_view.render_all([])
+        self.main.query_one(MemberList).show_members([], self.palette, self.symbols)
+
+    def _reset_state(self) -> None:
+        self.me = self.profile = None
+        self.guilds, self.channels, self.channel_index = [], {}, {}
+        self.messages, self.pending, self.users = {}, {}, {}
+        self.unread, self.mentions, self.history_done = set(), set(), set()
+        self.active_guild = self.active_channel = None
+        self.reply_to = self.editing = None
+        self.typing_now, self.member_lists = {}, {}
+        self.renderer.my_id = None
+        self._refresh_compose_mode()
 
     @property
     def log_view(self) -> MessageLog:
@@ -327,18 +431,27 @@ class KaoriApp(App[None]):
             return
         self._refresh_topbar()
         hosts = [] if self.offline else sorted(self.cfg.allowed_hosts)
-        self.main.query_one(StatusBar).show(HINT, self.palette, hosts)
+        self.main.query_one(StatusBar).show(HINT, self.palette, hosts, strict=GUARD.installed or self.offline)
 
     # ------------------------------------------------------------- startup
     @work(exclusive=True, group="startup")
     async def startup(self) -> None:
+        if self.backend is None:
+            return
+        self.status = "connecting"
+        self._refresh_bars()
         try:
-            self.me = await self.backend.start(self.on_backend_event)
+            self.profile = await self.backend.start(self.on_backend_event)
+            self.me = self.profile.user
             self.guilds = await self.backend.guilds()
+        except AuthError as exc:
+            await self._session_rejected(str(exc))
+            return
         except Exception as exc:
             log.exception("startup failed")
             self.status = "error"
-            self.log_view.system(f"startup failed: {exc}", error=True)
+            self.log_view.system(f"startup failed: {exc} — /reconnect to retry, /logout to switch account",
+                                 error=True)
             self._refresh_bars()
             return
         self.users[self.me.id] = self.me
@@ -349,16 +462,22 @@ class KaoriApp(App[None]):
             await self.select_guild(self.guilds[0].id)
         else:
             await self.select_guild(DM_GUILD_ID)
-            self.log_view.system(
-                "no servers yet — invite the bot to a server (OAuth2 URL generator, scope 'bot'); "
-                "showing direct messages"
-            )
+            self.log_view.system("this account isn't in any server yet — showing direct messages")
         self.preload_channels()
+
+    async def _session_rejected(self, reason: str) -> None:
+        if self.token and self.sessions.current and self.sessions.current.token == self.token:
+            self.sessions.forget()
+        await self.disconnect()
+        self.token = None
+        self.show_login(f"session ended: {reason} — please log in again")
 
     @work(exclusive=True, group="preload")
     async def preload_channels(self) -> None:
         """Fetch channel lists of other guilds so Ctrl+P / /find #name know them."""
-        for guild in [Guild(DM_GUILD_ID, "Direct Messages")] + self.guilds[:50]:
+        for guild in [Guild(DM_GUILD_ID, "Direct Messages")] + self.guilds[:100]:
+            if self.backend is None:
+                return
             if guild.id not in self.channels:
                 try:
                     self._store_channels(guild.id, await self.backend.channels(guild.id))
@@ -369,6 +488,11 @@ class KaoriApp(App[None]):
         self.channels[guild_id] = sort_channels(chans)
         for c in chans:
             self.channel_index[c.id] = c
+            if self.backend is not None and c.id != getattr(self.active_channel, "id", None):
+                if self.backend.is_unread(c):
+                    self.unread.add(c.id)
+            for u in c.recipients:
+                self.users.setdefault(u.id, u)
 
     async def _populate_guilds(self) -> None:
         lv = self.main.query_one("#guild-list", ListView)
@@ -420,6 +544,9 @@ class KaoriApp(App[None]):
         if not channel.is_text:
             self.notify("voice channels are not supported in a terminal", severity="warning")
             return
+        if self.active_channel is None or self.active_channel.id != channel.id:
+            self.reply_to = self.editing = None
+            self._refresh_compose_mode()
         self.active_channel = channel
         self.unread.discard(channel.id)
         self.mentions.discard(channel.id)
@@ -449,7 +576,122 @@ class KaoriApp(App[None]):
             for m in msgs:
                 self.users.setdefault(m.author.id, m.author)
             self.messages[channel.id] = msgs
+            if len(msgs) < self.cfg.message_limit:
+                self.history_done.add(channel.id)
         self._rerender_messages()
+        self._render_typing()
+        self.refresh_members()
+        self._ack_latest(channel.id)
+
+    def _ack_latest(self, channel_id: str) -> None:
+        msgs = self.messages.get(channel_id) or []
+        if msgs and self.backend is not None:
+            backend, last = self.backend, msgs[-1].id
+            self.run_worker(backend.ack(channel_id, last), group="ack", exclusive=False, exit_on_error=False)
+
+    # ------------------------------------------------------------- members sidebar
+    @work(exclusive=True, group="members", exit_on_error=False)
+    async def refresh_members(self) -> None:
+        chan, backend = self.active_channel, self.backend
+        if chan is None or backend is None or not self.ui_ready:
+            return
+        try:
+            members = await backend.members(chan.guild_id, chan.id)
+        except Exception as exc:
+            log.info("members failed: %s", exc)
+            members = []
+        if not members:  # fall back to people seen in this channel
+            seen: dict[str, User] = {m.author.id: m.author for m in self.messages.get(chan.id, [])}
+            members = [Member(u, backend.presence(u.id), group="Seen in channel") for u in seen.values()]
+        self.member_lists[chan.id] = members
+        self._render_members()
+
+    def _render_members(self) -> None:
+        if not self.ui_ready:
+            return
+        chan = self.active_channel
+        members = self.member_lists.get(chan.id, []) if chan else []
+        self.main.query_one(MemberList).show_members(members, self.palette, self.symbols)
+        online = sum(1 for m in members if m.status != "offline")
+        self.main.query_one("#members").border_title = self.typo.title(f"Members {online}/{len(members)}")
+
+    def action_toggle_members(self) -> None:
+        self.show_members = not self.show_members
+        self._apply_layout()
+        if self.show_members:
+            self.refresh_members()
+
+    # ------------------------------------------------------------- typing
+    def _render_typing(self) -> None:
+        if not self.ui_ready:
+            return
+        bar = self.main.query_one(TypingBar)
+        chan = self.active_channel
+        now = time.monotonic()
+        names = [n for n, until in (self.typing_now.get(chan.id, {}).values() if chan else []) if until > now]
+        bar.show_typing(names, self.palette)
+
+    def _expire_typing(self) -> None:
+        now = time.monotonic()
+        changed = False
+        for cid in list(self.typing_now):
+            alive = {u: v for u, v in self.typing_now[cid].items() if v[1] > now}
+            changed |= len(alive) != len(self.typing_now[cid])
+            self.typing_now[cid] = alive
+        if changed:
+            self._render_typing()
+
+    @on(Input.Changed, "#composer")
+    def _composer_changed(self, event: Input.Changed) -> None:
+        value = event.value
+        if (not value or value.startswith("/") or self.backend is None or self.active_channel is None
+                or self.editing is not None):
+            return
+        now = time.monotonic()
+        if now - self._last_typing_sent >= TYPING_SEND_EVERY:
+            self._last_typing_sent = now
+            self.run_worker(self.backend.typing(self.active_channel.id), group="typing", exclusive=True,
+                            exit_on_error=False)
+
+    # ------------------------------------------------------------- history
+    async def load_older(self) -> None:
+        chan, backend = self.active_channel, self.backend
+        if chan is None or backend is None or self._loading_older:
+            return
+        msgs = self.messages.get(chan.id, [])
+        if chan.id in self.history_done:
+            self.notify(f"beginning of {chan.label}")
+            return
+        self._loading_older = True
+        try:
+            older = await backend.messages(chan.id, self.cfg.message_limit, before=msgs[0].id if msgs else None)
+        except Exception as exc:
+            self.notify(f"could not load older messages: {exc}", severity="error")
+            return
+        finally:
+            self._loading_older = False
+        known = {m.id for m in msgs}
+        fresh = [m for m in older if m.id not in known]
+        if len(older) < self.cfg.message_limit:
+            self.history_done.add(chan.id)
+        if not fresh:
+            self.notify(f"beginning of {chan.label}")
+            return
+        for m in fresh:
+            self.users.setdefault(m.author.id, m.author)
+        self.messages[chan.id] = fresh + msgs
+        log_view = self.log_view
+        before_height = log_view.virtual_size.height
+        self._rerender_messages()
+        log_view.scroll_to(y=max(0, log_view.virtual_size.height - before_height), animate=False)
+        self.notify(f"loaded {len(fresh)} older message(s)")
+
+    def on_message_log_reached_top(self, event) -> None:
+        if self._loading_older or self.active_channel is None:
+            return
+        # pass the coroutine *function*: an exclusive worker cancelled before it starts
+        # must not leave an un-awaited coroutine behind
+        self.run_worker(self.load_older, group="older", exclusive=True, exit_on_error=False)
 
     async def jump_to(self, channel_id: str) -> bool:
         channel = self.channel_index.get(channel_id)
@@ -493,6 +735,9 @@ class KaoriApp(App[None]):
             return
         if isinstance(event.input, ComposerInput):
             event.input.remember(text)
+        if self.editing is not None and not text.startswith("/"):
+            await self.finish_edit(text)
+            return
         if text.startswith("//"):
             await self.send_text(text[1:])  # "//foo" sends a literal "/foo"
         elif text.startswith("/"):
@@ -529,11 +774,18 @@ class KaoriApp(App[None]):
             self.log_view.system(f"not sent: {exc}", error=True)
             return
         for chunk in chunks:
+            if self.backend is None:
+                self.notify("not connected", severity="error")
+                return
+            reply_id = self.reply_to.id if self.reply_to is not None else None
             try:
-                msg = await self.backend.send(self.active_channel.id, chunk)
+                msg = await self.backend.send(self.active_channel.id, chunk, reply_id)
             except Exception as exc:
                 self.log_view.system(f"send failed: {exc}", error=True)
                 return
+            if reply_id is not None:
+                self.reply_to = None
+                self._refresh_compose_mode()
             self._add_message(msg)
         if len(chunks) > 1:
             self.log_view.system(f"long message sent as {len(chunks)} parts")
@@ -552,15 +804,145 @@ class KaoriApp(App[None]):
             return
         await self.send_text(wire, raw=True)
 
-    def _on_cipher_change(self) -> None:
+    def _refresh_compose_mode(self) -> None:
         if not self.ui_ready:
             return
         composer = self.main.query_one("#composer", Input)
         status = self.cipher.status()
-        composer.border_title = f"{self.symbols.encrypted} {status}" if status else None
-        composer.placeholder = (
-            f"Message… will be sent as {status}" if status else "Message… (F1 / /help for commands)"
-        )
+        parts = []
+        if self.editing is not None:
+            parts.append("✎ editing your message — Enter saves, Esc cancels")
+        elif self.reply_to is not None:
+            parts.append(f"↩ replying to {self.reply_to.author.display} — Esc cancels")
+        if status:
+            parts.append(f"{self.symbols.encrypted} {status}")
+        composer.border_title = " · ".join(parts) or None
+        if self.editing is not None:
+            composer.placeholder = "edit message…"
+        elif status:
+            composer.placeholder = f"Message… will be sent as {status}"
+        else:
+            where = f" #{self.active_channel.label}" if self.active_channel else ""
+            composer.placeholder = f"Message{where}… (F1 / /help for commands)"
+
+    def cancel_compose_mode(self) -> bool:
+        if self.editing is None and self.reply_to is None:
+            return False
+        was_editing = self.editing is not None
+        self.editing = self.reply_to = None
+        if was_editing:
+            self.main.query_one("#composer", Input).value = ""
+        self._refresh_compose_mode()
+        return True
+
+    def start_reply(self, msg: Message) -> None:
+        self.editing = None
+        self.reply_to = msg
+        self._refresh_compose_mode()
+        self.main.query_one("#composer", Input).focus()
+
+    def start_edit(self, msg: Message) -> None:
+        if self.me is None or msg.author.id != self.me.id:
+            self.notify("you can only edit your own messages", severity="warning")
+            return
+        self.reply_to = None
+        self.editing = msg
+        composer = self.main.query_one("#composer", Input)
+        composer.value = msg.content
+        composer.cursor_position = len(composer.value)
+        composer.focus()
+        self._refresh_compose_mode()
+
+    async def finish_edit(self, text: str) -> None:
+        msg, self.editing = self.editing, None
+        self._refresh_compose_mode()
+        if msg is None or self.backend is None:
+            return
+        if self.emotes.expand_on_send:
+            text = self.emotes.expand(text)
+        if text == msg.content:
+            return
+        try:
+            updated = await self.backend.edit(msg.channel_id, msg.id, text)
+        except Exception as exc:
+            self.log_view.system(f"edit failed: {exc}", error=True)
+            return
+        self._replace_message(updated)
+
+    def confirm_delete(self, msg: Message) -> None:
+        if self.me is None or msg.author.id != self.me.id:
+            self.notify("you can only delete your own messages", severity="warning")
+            return
+
+        def done(choice: str | None) -> None:
+            if choice == "yes":
+                self.run_worker(self._delete(msg), exit_on_error=False)
+
+        self.push_screen(PickerScreen(f"Delete for everyone? “{snippet(msg.content, [], 50)}”",
+                                      [("✕ Yes, delete it", "yes"), ("Cancel", "no")], filterable=False), done)
+
+    async def _delete(self, msg: Message) -> None:
+        if self.backend is None:
+            return
+        try:
+            await self.backend.delete(msg.channel_id, msg.id)
+        except Exception as exc:
+            self.log_view.system(f"delete failed: {exc}", error=True)
+            return
+        self._remove_message(msg.channel_id, msg.id)
+
+    async def discord_react(self, msg: Message, emoji: str) -> None:
+        if self.backend is None:
+            return
+        mine = next((r for r in msg.reactions if r.emoji == emoji and r.me), None)
+        try:
+            await self.backend.react(msg.channel_id, msg.id, emoji, add=mine is None)
+        except Exception as exc:
+            self.log_view.system(f"reaction failed: {exc}", error=True)
+            return
+        self._apply_reaction(msg.channel_id, msg.id, emoji, -1 if mine else 1, True)
+
+    def _replace_message(self, msg: Message) -> None:
+        msgs = self.messages.get(msg.channel_id)
+        if msgs is None:
+            return
+        for i, existing in enumerate(msgs):
+            if existing.id == msg.id:
+                if msg.reply_to is None:
+                    msg.reply_to = existing.reply_to
+                msgs[i] = msg
+        if self.active_channel and self.active_channel.id == msg.channel_id:
+            self._rerender_messages()
+
+    def _remove_message(self, channel_id: str, message_id: str) -> None:
+        msgs = self.messages.get(channel_id)
+        if msgs is not None:
+            self.messages[channel_id] = [m for m in msgs if m.id != message_id]
+            if self.active_channel and self.active_channel.id == channel_id:
+                self._rerender_messages()
+
+    def _apply_reaction(self, channel_id: str, message_id: str, emoji: str, delta: int, by_me: bool) -> None:
+        msg = next((m for m in self.messages.get(channel_id, []) if m.id == message_id), None)
+        if msg is None:
+            return
+        r = next((x for x in msg.reactions if x.emoji == emoji), None)
+        if r is None and delta > 0:
+            msg.reactions.append(Reaction(emoji, 1, by_me))
+        elif r is not None:
+            if by_me and (delta > 0) == r.me:
+                return  # already applied locally (REST reply raced the gateway echo)
+            r.count += delta
+            if by_me:
+                r.me = delta > 0
+            if r.count <= 0:
+                msg.reactions.remove(r)
+        if self.active_channel and self.active_channel.id == channel_id:
+            self._rerender_messages()
+
+    def _on_cipher_change(self) -> None:
+        if not self.ui_ready:
+            return
+        self._refresh_compose_mode()
         keys = tuple(self.cipher.keys)
         if keys != self._known_keys:
             self._known_keys = keys
@@ -660,10 +1042,17 @@ class KaoriApp(App[None]):
         if msg is None:
             return
         saved = self.store.is_bookmarked(msg.id)
-        actions: list[tuple[str, Any]] = [("☆ Remove bookmark" if saved else "★ Save bookmark", ("save", None))]
-        mine = set(self.store.reactions(msg.id))
+        own = self.me is not None and msg.author.id == self.me.id
+        actions: list[tuple[str, Any]] = [("↩ Reply", ("reply", None))]
+        if own:
+            actions += [("✎ Edit", ("edit", None)), ("✕ Delete", ("delete", None))]
+        reacted = {r.emoji for r in msg.reactions if r.me}
         for emoji in self.quick_reactions:
-            actions.append((f"{'Remove' if emoji in mine else 'React'} {emoji}  (local)", ("react", emoji)))
+            actions.append((f"{'Remove' if emoji in reacted else 'React'} {emoji} on Discord", ("dreact", emoji)))
+        actions.append(("☆ Remove bookmark" if saved else "★ Save bookmark (local)", ("save", None)))
+        mine = set(self.store.reactions(msg.id))
+        for emoji in self.quick_reactions[:3]:
+            actions.append((f"{'Remove' if emoji in mine else 'Add'} local-only mark {emoji}", ("react", emoji)))
         actions += [
             ("❝ Quote into input", ("quote", None)),
             ("⧉ Copy text (input + clipboard)", ("copy", None)),
@@ -679,7 +1068,15 @@ class KaoriApp(App[None]):
             return
         kind, arg = choice
         composer = self.main.query_one("#composer", Input)
-        if kind == "save":
+        if kind == "reply":
+            self.start_reply(msg)
+        elif kind == "edit":
+            self.start_edit(msg)
+        elif kind == "delete":
+            self.confirm_delete(msg)
+        elif kind == "dreact":
+            self.run_worker(self.discord_react(msg, arg), exit_on_error=False)
+        elif kind == "save":
             if self.store.is_bookmarked(msg.id):
                 self.store.remove_bookmark(msg.id)
                 self.notify("bookmark removed")
@@ -827,6 +1224,8 @@ class KaoriApp(App[None]):
         lv = self.log_view
         handler = getattr(self, f"cmd_{cmd.replace('-', '_')}", None)
         aliases = {"secret": "s", "exit": "quit", "q": "quit", "hotkeys": "help", "?": "help",
+                   "profile": "me", "whoami": "me", "account": "me", "switch": "accounts",
+                   "del": "delete", "rm": "delete", "r": "reply", "history": "older", "base64": "b64",
                    "bookmarks": "saved", "bookmark": "save", "search": "find", "macro_list": "macros"}
         if handler is None and cmd in aliases:
             handler = getattr(self, f"cmd_{aliases[cmd]}")
@@ -836,6 +1235,165 @@ class KaoriApp(App[None]):
         result = handler(arg)
         if hasattr(result, "__await__"):
             await result
+
+    # --- account
+    def _my_messages(self) -> list[Message]:
+        if self.active_channel is None or self.me is None:
+            return []
+        return [m for m in self.messages.get(self.active_channel.id, []) if m.author.id == self.me.id]
+
+    def cmd_me(self, arg: str) -> None:
+        self.action_account()
+
+    def action_account(self) -> None:
+        p = self.profile
+        if p is None:
+            self.notify("not logged in", severity="warning")
+            return
+        status = self.backend.presence(p.user.id) if self.backend else "offline"
+        email = p.email or "-"
+        if "@" in email:
+            local, _, dom = email.partition("@")
+            email = f"{local[:1]}***@{dom}"
+        title = (f"{p.user.display}  {p.user.handle}  id {p.user.id} · {status} · 2FA {'on' if p.mfa_enabled else 'off'}"
+                 f" · Discord Nitro: {p.nitro} · email {email}")
+        items: list[tuple[str, Any]] = [(f"● Set status: {s}", ("presence", s)) for s in PRESENCE_CHOICES]
+        others = [a for a in self.sessions.accounts if a.user_id != p.user.id]
+        items += [(f"⇄ Switch to @{a.username}", ("switch", a.user_id)) for a in others]
+        items += [("+ Log in to another account", ("login", None)),
+                  ("⎋ Log out (ends this session on Discord too)", ("logout", None))]
+        if self.offline:
+            items = [i for i in items if i[1][0] == "presence"]
+        self.push_screen(PickerScreen(title, items, filterable=False), self._account_action)
+
+    def _account_action(self, choice: tuple[str, Any] | None) -> None:
+        if choice is None:
+            return
+        kind, arg = choice
+        if kind == "presence":
+            self.run_worker(self.cmd_presence(arg), exit_on_error=False)
+        elif kind == "switch":
+            self.run_worker(self.switch_account(arg), exit_on_error=False)
+        elif kind == "login":
+            self.run_worker(self.cmd_login(""), exit_on_error=False)
+        elif kind == "logout":
+            self.run_worker(self.cmd_logout("yes"), exit_on_error=False)
+
+    async def cmd_presence(self, arg: str) -> None:
+        status = arg.strip().lower()
+        if status not in PRESENCE_CHOICES:
+            self.log_view.system(f"usage: /presence {'|'.join(PRESENCE_CHOICES)}", error=True)
+            return
+        if self.backend is None:
+            return
+        await self.backend.set_presence(status)
+        self.status = status if status != "invisible" else "invisible"
+        self._refresh_bars()
+        if self.me:
+            for members in self.member_lists.values():
+                for m in members:
+                    if m.user.id == self.me.id:
+                        m.status = "offline" if status == "invisible" else status
+            self._render_members()
+        self.notify(f"status: {status}")
+
+    async def cmd_logout(self, arg: str) -> None:
+        if self.offline:
+            self.log_view.system("demo mode has no account to log out of", error=True)
+            return
+        if arg.strip().lower() not in ("yes", "y", "now"):
+            self.push_screen(PickerScreen("Log out? This also ends the session token on Discord.",
+                                          [("⎋ Yes, log out", "yes"), ("Cancel", "no")], filterable=False),
+                             lambda c: self.run_worker(self.cmd_logout("yes")) if c == "yes" else None)
+            return
+        token = self.token
+        await self.disconnect()
+        if token:
+            await remote_logout(self.cfg, token)
+        self.sessions.forget()
+        self.token = None
+        self.show_login("logged out")
+
+    async def cmd_login(self, arg: str) -> None:
+        """Add / switch to another account (the current one stays saved)."""
+        if self.offline:
+            self.log_view.system("demo mode — start without --demo to log in", error=True)
+            return
+        await self.disconnect()
+        self.token = None
+        self.show_login("log in to another account — saved accounts are listed above")
+
+    async def switch_account(self, user_id: str) -> None:
+        acc = self.sessions.switch(user_id)
+        if acc is None:
+            self.notify("no such saved account", severity="error")
+            return
+        await self.disconnect()
+        self.connect(acc.token)
+
+    async def cmd_accounts(self, arg: str) -> None:
+        rows = self.sessions.describe()
+        if not rows:
+            self.log_view.system("no saved accounts")
+            return
+        if arg.strip():
+            target = arg.strip().lstrip("@").lower()
+            acc = next((a for a in self.sessions.accounts if a.username.lower() == target or a.user_id == target), None)
+            if acc is None:
+                self.log_view.system(f"no saved account {arg!r}", error=True)
+                return
+            await self.switch_account(acc.user_id)
+            return
+        listing = " · ".join(f"{'▶ ' if r['active'] else ''}{r['user']} ({r['id']}, token {r['token']})" for r in rows)
+        self.log_view.system(f"saved accounts: {listing} — /accounts <username> switches, F12 for more")
+
+    async def cmd_reconnect(self, arg: str) -> None:
+        if self.offline or not self.token:
+            self.startup()
+            return
+        token = self.token
+        await self.disconnect()
+        self.connect(token)
+
+    # --- messages
+    async def cmd_reply(self, arg: str) -> None:
+        n, text = self._split_n(arg)
+        msg = self.nth_message(n)
+        if msg is None:
+            self.log_view.system(f"no message #{n} in this channel", error=True)
+            return
+        self.start_reply(msg)
+        if text:
+            await self.send_text(text)
+
+    async def cmd_edit(self, arg: str) -> None:
+        mine = self._my_messages()
+        if not mine:
+            self.log_view.system("you have no messages in this channel to edit", error=True)
+            return
+        if arg.strip():
+            self.editing = mine[-1]
+            await self.finish_edit(arg.strip())
+        else:
+            self.start_edit(mine[-1])
+
+    def cmd_delete(self, arg: str) -> None:
+        mine = self._my_messages()
+        n = int(arg) if arg.strip().isdigit() else 1
+        if not 1 <= n <= len(mine):
+            self.log_view.system("no such message of yours in this channel", error=True)
+            return
+        self.confirm_delete(mine[-n])
+
+    async def cmd_older(self, arg: str) -> None:
+        await self.load_older()
+
+    def cmd_members(self, arg: str) -> None:
+        if arg.lower() in ("on", "off"):
+            self.show_members = arg.lower() == "on"
+            self._apply_layout()
+        else:
+            self.action_toggle_members()
 
     # --- look
     def cmd_theme(self, arg: str) -> None:
@@ -866,19 +1424,49 @@ class KaoriApp(App[None]):
     async def cmd_s(self, arg: str) -> None:
         await self.send_encrypted(arg)
 
-    def cmd_enc(self, arg: str) -> None:
+    async def cmd_rot13(self, arg: str) -> None:
+        await self.send_encrypted(f"rot13 {arg}")
+
+    async def cmd_b64(self, arg: str) -> None:
+        await self.send_encrypted(f"base64 {arg}")
+
+    async def cmd_rev(self, arg: str) -> None:
+        await self.send_encrypted(f"reverse {arg}")
+
+    async def cmd_leet(self, arg: str) -> None:
+        await self.send_encrypted(f"leet {arg}")
+
+    async def cmd_xor(self, arg: str) -> None:
+        await self.send_encrypted(f"xor {arg}")
+
+    async def cmd_caesar(self, arg: str) -> None:
+        await self.send_encrypted(f"caesar {arg}")
+
+    async def cmd_enc(self, arg: str) -> None:
+        """/enc <mode>[:key] [key] <text>  -> send one encrypted message
+        /enc <mode>[:key] [key] [n]     -> encrypt the next n messages (no n = until /enc off)
+        /enc off"""
         lv = self.log_view
         if not arg:
-            lv.system(f"fun mode: {self.cipher.status() or 'off'}. Usage: /enc <mode>[:key] [count] · /enc off")
+            lv.system(f"fun mode: {self.cipher.status() or 'off'}. /enc <mode> [key] <text> · "
+                      "/enc <mode> [key] [n] · /enc off · shortcuts /rot13 /b64 /rev /leet /xor <key> <text>")
             return
         if arg.lower() in ("off", "stop", "none"):
             self.cipher.disarm()
             lv.system("fun mode off — messages are sent as plain text")
             return
         try:
-            spec, count = parse_spec(arg, want_count=True)
+            spec, _ = parse_spec(arg)
         except FunCryptError as exc:
             lv.system(str(exc), error=True)
+            return
+        rest = spec.rest.strip()
+        if rest and not rest.isdigit():
+            await self.send_encrypted(arg)
+            return
+        count = int(rest) if rest else None
+        if count is not None and count < 1:
+            lv.system("message count must be at least 1", error=True)
             return
         self.cipher.arm(spec, count)
         span = "until /enc off" if count is None else f"for the next {count} message(s)"
@@ -940,10 +1528,36 @@ class KaoriApp(App[None]):
         self.action_saved()
 
     # --- reactions (local)
-    def cmd_react(self, arg: str) -> None:
+    def _parse_react(self, arg: str) -> tuple[str, Message] | None:
         parts = arg.split()
         if not parts:
-            self.log_view.system(f"usage: /react <:emote:|emoji> [n] · quick: {' '.join(self.quick_reactions)}", error=True)
+            self.log_view.system(f"usage: <:emote:|emoji> [n] · quick: {' '.join(self.quick_reactions)}", error=True)
+            return None
+        emoji = parts[0]
+        if re.fullmatch(r"[a-z0-9_+\-]+", emoji):
+            emoji = f":{emoji}:"
+        emoji = self.emotes.expand(emoji)
+        if emoji.startswith(":") and emoji.endswith(":"):
+            self.log_view.system(f"unknown emote {emoji}; /emotes lists them", error=True)
+            return None
+        n = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 1
+        msg = self.nth_message(n)
+        if msg is None:
+            self.log_view.system(f"no message #{n} in this channel", error=True)
+            return None
+        return emoji[:16], msg
+
+    async def cmd_react(self, arg: str) -> None:
+        """Real Discord reaction on the n-th newest message (toggles)."""
+        parsed = self._parse_react(arg)
+        if parsed:
+            await self.discord_react(parsed[1], parsed[0])
+
+    def cmd_lreact(self, arg: str) -> None:
+        """Local-only mark (never sent)."""
+        parts = arg.split()
+        if not parts:
+            self.log_view.system(f"usage: /lreact <:emote:|emoji> [n] · quick: {' '.join(self.quick_reactions)}", error=True)
             return
         emoji = parts[0]
         if re.fullmatch(r"[a-z0-9_+\-]+", emoji):
@@ -1164,21 +1778,45 @@ class KaoriApp(App[None]):
         elif event.kind == "message_create":
             self._add_message(event.data)
         elif event.kind == "message_update":
-            msg: Message = event.data
-            msgs = self.messages.get(msg.channel_id)
-            if msgs is not None:
-                for i, existing in enumerate(msgs):
-                    if existing.id == msg.id:
-                        msgs[i] = msg
-                if self.active_channel and self.active_channel.id == msg.channel_id:
-                    self._rerender_messages()
+            self._replace_message(event.data)
         elif event.kind == "message_delete":
-            channel_id, message_id = event.data
-            msgs = self.messages.get(channel_id)
-            if msgs is not None:
-                self.messages[channel_id] = [m for m in msgs if m.id != message_id]
-                if self.active_channel and self.active_channel.id == channel_id:
-                    self._rerender_messages()
+            self._remove_message(*event.data)
+        elif event.kind == "reaction":
+            self._apply_reaction(*event.data)
+        elif event.kind == "typing":
+            cid, uid, name = event.data
+            self.typing_now.setdefault(cid, {})[uid] = (name, time.monotonic() + TYPING_SHOW_SECONDS)
+            if self.active_channel and self.active_channel.id == cid:
+                self._render_typing()
+        elif event.kind == "presence":
+            uid, status = event.data
+            changed = False
+            for members in self.member_lists.values():
+                for m in members:
+                    if m.user.id == uid and m.status != status:
+                        m.status, changed = status, True
+            if changed:
+                self._render_members()
+        elif event.kind == "members":
+            gid, cid, members = event.data
+            chan = self.active_channel
+            if chan is not None and chan.guild_id == gid and (not cid or cid == chan.id) and members:
+                self.member_lists[chan.id] = members
+                self._render_members()
+        elif event.kind == "read":
+            cid = event.data
+            self.unread.discard(cid)
+            for item in self.main.query(ChannelItem):
+                if item.channel.id == cid:
+                    item.set_unread(False)
+        elif event.kind == "guild_delete":
+            gid = event.data
+            self.guilds = [g for g in self.guilds if g.id != gid]
+            await self._populate_guilds()
+            if self.active_guild == gid:
+                await self.select_guild(self.guilds[0].id if self.guilds else DM_GUILD_ID)
+        elif event.kind == "auth_failed":
+            await self._session_rejected(str(event.data))
         elif event.kind == "guild_create":
             guild, chans = event.data
             if not any(g.id == guild.id for g in self.guilds):
@@ -1191,7 +1829,7 @@ class KaoriApp(App[None]):
             if self.active_guild is None:
                 await self.select_guild(guild.id)
         elif event.kind in ("channel_create", "channel_delete"):
-            chan: Channel = event.data
+            chan = event.data
             existing = [c for c in self.channels.get(chan.guild_id, []) if c.id != chan.id]
             if event.kind == "channel_create":
                 existing.append(chan)
@@ -1219,9 +1857,18 @@ class KaoriApp(App[None]):
                 return
             pend.append(msg)
             del pend[: max(0, len(pend) - 100)]
+        typers = self.typing_now.get(msg.channel_id)
+        if typers and msg.author.id in typers:
+            del typers[msg.author.id]
+        chan = self.channel_index.get(msg.channel_id)
+        if chan is not None:
+            chan.last_message_id = msg.id
         active = self.active_channel is not None and self.active_channel.id == msg.channel_id
         if active:
             self.log_view.append_message(msg)
+            self._render_typing()
+            if self.me is not None and msg.author.id != self.me.id and self.screen is self.main:
+                self._ack_latest(msg.channel_id)
         else:
             self.unread.add(msg.channel_id)
             for item in self.main.query(ChannelItem):
@@ -1253,6 +1900,8 @@ class KaoriApp(App[None]):
                     title=f"{reason}", severity="warning", timeout=6)
 
     async def on_unmount(self) -> None:
+        if self.backend is None:
+            return
         try:
             await self.backend.stop()
         except Exception:

@@ -40,12 +40,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--theme", help="start with theme: black | blue | green | <custom>")
     p.add_argument("--api-url", help="override API_BASE_URL for this run")
     p.add_argument("--gateway-url", help="override DISCORD_GATEWAY_URL for this run")
-    p.add_argument("--font", help="in-app font style: default | mono-bold | nerd-glyphs | retro-ascii")
+    p.add_argument("--font", help="in-app font style: default | bold-headers | nerd-icons | retro-ascii")
     p.add_argument("--font-snippet", nargs="?", const="auto", metavar="TERMINAL",
                    help="print a font config snippet for your terminal (kitty, alacritty, foot, wezterm, "
                         "ghostty, iterm2, windows-terminal) and exit")
     p.add_argument("--demo", action="store_true", help="offline demo data, zero network access")
     p.add_argument("--check", action="store_true", help="print effective config (token redacted) and exit")
+    p.add_argument("--logout", action="store_true",
+                   help="forget the saved session(s) on this machine and exit (use /logout inside the "
+                        "app to also end the session on Discord)")
     return p
 
 
@@ -94,13 +97,39 @@ def main(argv: list[str] | None = None) -> int:
     else:
         logging.getLogger().addHandler(logging.NullHandler())
 
+    from pathlib import Path
+
+    from .auth import SessionStore, default_session_path
+
+    if cfg.session_file.lower() == "none":
+        session_path = None
+    elif cfg.session_file:
+        session_path = Path(cfg.session_file).expanduser()
+    else:
+        session_path = default_session_path(ORIGINAL_ENV)
+    sessions = SessionStore(session_path)
+
+    if args.logout:
+        n = len(sessions.accounts)
+        for acc in list(sessions.accounts):
+            sessions.forget(acc.user_id)
+        print(f"xx-kaori: forgot {n} saved session(s) in {session_path or 'memory'}")
+        return 0
+
     if args.check:
+        current = sessions.current
         print(f"API_BASE_URL       = {cfg.api_base_url}")
-        print(f"GATEWAY_URL        = {cfg.gateway_url}")
-        print(f"auth_scheme        = {cfg.auth_scheme}")
-        print(f"token              = {'set (' + str(len(cfg.token)) + ' chars)' if cfg.token else 'NOT SET'}")
+        print(f"GATEWAY_URL        = {cfg.gateway_url}"
+              + ("  (asked from API_BASE_URL/gateway at login)" if cfg.gateway_auto else ""))
         print(f"TELEMETRY_ENABLED  = {str(cfg.telemetry_enabled).lower()}")
-        print(f"allowed hosts      = {', '.join(sorted(cfg.allowed_hosts))}")
+        print(f"STRICT_API_ONLY    = {str(cfg.strict_api_only).lower()}")
+        print(f"allowed hosts      = {cfg.api_host}" + (" + gateway host announced by it" if cfg.gateway_auto
+                                                         else f", {cfg.gateway_host}"))
+        print("account            = " + (f"@{current.username} (id {current.user_id}, token {current.masked_token})"
+                                          if current else "not logged in — the login screen will open"))
+        print(f"token override     = {'DISCORD_TOKEN set' if cfg.token else 'none'}")
+        print(f"session file       = {session_path or 'memory only'}")
+        print(f"console mode       = {cfg.console_mode}")
         print(f"theme / border     = {cfg.theme} / {cfg.border}")
         print(f"font style         = {cfg.font_style}")
         print(f"terminal font      = {cfg.terminal_font_family} {cfg.terminal_font_size:g} (terminal: {cfg.terminal})")
@@ -110,11 +139,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     # Demo mode: allowlist is empty -> every outbound connection is refused.
-    lock_down([] if args.demo else cfg.allowed_hosts)
+    # Account mode: only API_BASE_URL's host (+ the gateway it announces, added at login).
+    if args.demo or cfg.strict_api_only:
+        lock_down([] if args.demo else cfg.allowed_hosts)
 
-    from pathlib import Path
-
-    from .net.backend import DemoBackend, DiscordBackend
+    from .net.backend import DemoBackend
     from .store import Store, default_data_path
     from .ui.app import KaoriApp
 
@@ -126,8 +155,8 @@ def main(argv: list[str] | None = None) -> int:
         data_path = default_data_path(ORIGINAL_ENV)
 
     try:
-        backend = DemoBackend(cfg) if args.demo else DiscordBackend(cfg)
-        app = KaoriApp(cfg, backend, Store(data_path))
+        backend = DemoBackend(cfg) if args.demo else None  # None -> saved session or login screen
+        app = KaoriApp(cfg, backend, Store(data_path), sessions=sessions)
     except ValueError as exc:
         print(f"xx-kaori: {exc}", file=sys.stderr)
         return 2

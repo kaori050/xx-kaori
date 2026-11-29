@@ -18,7 +18,7 @@ from ..perks import PerkSettings, banner, divider, nick_text, render_badges
 from ..themes import Palette
 
 _FENCE_RE = re.compile(r"```[a-zA-Z0-9_+-]*\n?(.*?)```", re.S)
-_USER_MENTION_RE = re.compile(r"<@!?(\d+)>")
+_MENTION_RE = re.compile(r"<(@!?|#|@&)(\d+)>|<a?:(\w{1,32}):\d+>")
 
 
 @dataclass
@@ -31,6 +31,7 @@ class MessageRenderer:
     reactions: Callable[[str], list[str]] = lambda _id: []
     is_saved: Callable[[str], bool] = lambda _id: False
     names: Callable[[str], str | None] = lambda _id: None  # user id -> display name
+    channel_names: Callable[[str], str | None] = lambda _id: None
     lock_symbol: str = "🔒"
     typo: FontStyle = field(default_factory=lambda: FONT_STYLES["default"])
     width: int = 60
@@ -66,12 +67,19 @@ class MessageRenderer:
                 out.append(chunk, style=f"bold {p.accent}")
                 continue
             pos = 0
-            for m in _USER_MENTION_RE.finditer(chunk):
+            for m in _MENTION_RE.finditer(chunk):
                 out.append(chunk[pos:m.start()], style=style)
-                uid = m.group(1)
-                name = self.names(uid) or uid
-                mine = uid == self.my_id
-                out.append(f"@{name}", style=f"bold {p.mention}" + (f" on {p.selection_bg}" if mine else ""))
+                kind, ident, emoji = m.group(1), m.group(2), m.group(3)
+                if emoji:
+                    out.append(f":{emoji}:", style=f"bold {p.accent}")
+                elif kind == "#":
+                    out.append(f"#{self.channel_names(ident) or ident}", style=f"bold {p.accent}")
+                elif kind == "@&":
+                    out.append("@role", style=f"bold {p.mention}")
+                else:
+                    name = self.names(ident) or ident
+                    mine = ident == self.my_id
+                    out.append(f"@{name}", style=f"bold {p.mention}" + (f" on {p.selection_bg}" if mine else ""))
                 pos = m.end()
             out.append(chunk[pos:], style=style)
         return out
@@ -98,6 +106,10 @@ class MessageRenderer:
             self.my_id in msg.mentions or f"<@{self.my_id}>" in msg.content
         )
         line = Text()
+        if msg.reply_to is not None:
+            line.append("      ↳ ", style=p.muted)
+            line.append(msg.reply_to.author, style=f"bold {p.muted}")
+            line.append(f" {msg.reply_to.snippet}\n", style=f"italic {p.muted}")
         line.append(msg.timestamp.astimezone().strftime("%H:%M "),
                     style=f"bold {p.accent}" if self.typo.timestamp_bold else p.muted)
         prefix = perks.my_prefix if mine else perks.prefix
@@ -121,6 +133,12 @@ class MessageRenderer:
             line.append_text(self._encrypted(decoded, body_style))
         for name in msg.attachments:
             line.append(f"  [file: {name}]", style=p.accent)
+        if msg.reactions:
+            line.append("  ")
+            for r in msg.reactions:
+                label = f" {self.emotes.expand(r.emoji)} {r.count} "
+                line.append(label, style=f"bold {p.selection_fg} on {p.selection_bg}" if r.me else f"{p.text} on {p.panel}")
+                line.append(" ")
         if msg.edited:
             line.append(" (edited)", style=p.muted)
         reactions = self.reactions(msg.id)

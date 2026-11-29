@@ -1,163 +1,69 @@
 # XX Kaori configuration.
 # Copy to ~/.config/xx-kaori/config.toml (or ./config.toml) and edit.
-# /theme, /font and /termfont write their changes back into this file.
-# Precedence: defaults < config.toml < .env < environment variables.
+# Settings (S / F7), /theme and /font write their changes back into this file,
+# keeping your comments. Precedence: defaults < config.toml < .env < environment.
 
 [api]
 # Every request starts here (env: DISCORD_API_URL or API_BASE_URL). Point it at any
 # Discord-compatible server (e.g. a self-hosted Spacebar instance) to use that instead.
 base_url = "https://discord.com/api/v10"
-# Gateway websocket (env: DISCORD_GATEWAY_URL). "auto" = ask base_url + "/gateway",
-# so API_BASE_URL stays the single root. Or set an explicit wss:// URL.
+# Gateway websocket (env: DISCORD_GATEWAY_URL). "auto" = ask base_url + "/gateway".
 gateway_url = "auto"
-# You normally log in on the login screen (session saved with 0600 permissions).
-# A token here / in DISCORD_TOKEN overrides the saved session — avoid storing it in plain files.
+# You normally log in on the login screen. A token here / in DISCORD_TOKEN overrides
+# the saved accounts — avoid storing it in plain files.
 token = ""
-request_timeout = 15.0
+request_timeout = 15       # seconds
 
 [privacy]
-# Must stay false. XX Kaori contains no telemetry; true is rejected at startup.
-telemetry_enabled = false
-# true: socket-level allowlist — only the API_BASE_URL host and the gateway host it
-# announces can be contacted (env: STRICT_API_ONLY). false: no socket guard.
+telemetry_enabled = false  # must stay false; true is rejected at startup
+# true: REST goes only to the API host (no proxies, no redirects), the websocket only
+# to the gateway host, images only to [media].hosts.  (env: STRICT_API_ONLY)
 strict_api_only = true
 
-[captcha]
-# When Discord asks for a CAPTCHA, YOU solve it; XX Kaori retries the action with your answer.
-auto_open_browser = true   # open the one-time page in a browser if a display exists (env AUTO_OPEN_CAPTCHA_BROWSER)
-helper = true              # serve that page on 127.0.0.1 (env XX_KAORI_CAPTCHA_HELPER)
-helper_port = 0            # 0 = random; fix it (e.g. 8765) for `ssh -N -L 8765:127.0.0.1:8765 host`
-timeout = 300              # seconds before the page expires ("New link" makes another)
-
 [ui]
-theme = "black"            # black | blue | green | any custom theme below
-# Border style for all panels: round heavy double solid ascii dashed tall thick wide panel ...
-border = "round"
+theme = "black"            # black | blue | green          (F2)
+density = "normal"         # normal | compact
+images = "auto"            # auto (colour previews) | ascii | hide
+console_mode = "auto"      # auto | on | off — ASCII-only for plain Linux consoles
 message_limit = 50         # messages fetched per channel (1..100)
-log_file = ""              # local debug log; empty = no logging
-density = "normal"         # normal | compact   (or: Settings → Appearance)
-images = "auto"            # auto (colour previews) | ascii | hide   (env XX_KAORI_IMAGES)
-# Plain Linux VT / serial console (no X11/Wayland): ASCII symbols, no animation.
-# auto = when TERM=linux/vt100/…   (env: XX_KAORI_CONSOLE)
-console_mode = "auto"
+
+[fonts]
+# In-app typography (F10): default | bold-headers | nerd-icons | retro-ascii
+style = "default"
+# Font for your terminal emulator. XX Kaori can't set it itself — run
+# `xx-kaori --font-snippet` (or /termfont) to get a config snippet for your terminal.
+family = "JetBrainsMono Nerd Font"
+size = 13
 
 [chat]
-gif_autoplay = true        # play GIFs in the full-screen viewer automatically
-default_encryption = "off" # off | rot13 | xor | base64 — fun encryption for every message you send
+gif_autoplay = true
+default_encryption = "off" # off | rot13 | xor | base64
 default_xor_key = ""       # needed when default_encryption = "xor"
 
 [media]
-# Images/GIFs are downloaded from Discord's media CDN — the only hosts besides
-# API_BASE_URL + gateway that XX Kaori contacts, and only while this is on.
-load = true                # env XX_KAORI_LOAD_MEDIA
+# Images/GIFs are downloaded only from these hosts, and only while load = true.
+load = true
 hosts = ["cdn.discordapp.com", "media.discordapp.net", "*.discordapp.net"]
-gif_dir = ""               # your local GIF folder ("" = ~/.local/share/xx-kaori/gifs)
+
+[captcha]
+# When Discord asks for a CAPTCHA, YOU solve it; XX Kaori retries with your answer.
+auto_open_browser = true   # open the one-time page in a browser when a display exists
+helper_port = 0            # 0 = random; fix it (e.g. 8765) for `ssh -N -L 8765:127.0.0.1:8765 host`
 
 [voice]
-# Voice channels run in monitoring mode (join/leave, mute/deafen flags, who's there);
-# audio transport isn't implemented yet. These are saved for when it is.
+# Voice runs in monitoring mode (join/leave, mute/deafen, who's talking);
+# audio transport isn't implemented. These are kept for when it is.
+activation = "voice"       # voice | ptt
 input = "default"
 output = "default"
 volume = 100               # 0..200
-activation = "voice"       # voice | ptt
-
-[fonts]
-# In-app typography (instant switch: F10 / Ctrl+O, /font <style>, /fonts to preview)
-#   default | bold-headers | nerd-icons | retro-ascii        env: XX_KAORI_FONT
-style = "default"
-# Font you want your terminal emulator to use. XX Kaori can't set it directly;
-# /termfont prints a snippet for your terminal, /termfont export writes it to
-# ~/.config/xx-kaori/terminal-fonts/, `xx-kaori --font-snippet kitty` prints it.
-family = "JetBrainsMono Nerd Font"
-size = 13
-terminal = "auto"          # auto | kitty | alacritty | foot | wezterm | ghostty | iterm2 | windows-terminal
-
-[symbols]
-guild = "◆"
-dm = "@"
-text_channel = "#"
-voice_channel = "♪"
-category = "▾"
-unread = "•"
-selected = "▶"
-online = "●"
-offline = "○"
-encrypted = "🔒"          # marker before [ENC:…] tags
-
-# Override any palette key of a built-in theme:
-#   background surface panel border border_focus accent text muted
-#   selection_bg selection_fg author self_author mention
-#   online idle dnd error warning success
-[themes.blue]
-accent = "#5ab4ff"
-
-# Or define a new theme based on a built-in one; cycle to it with F2 or /theme amber
-[themes.amber]
-base = "black"
-accent = "#ffb000"
-border_focus = "#ffb000"
-author = "#ffcc66"
-text = "#ffe8b3"
-
-# ---------------------------------------------------------------------------
-# «Terminal Nitro» — local, cosmetic perks. Only you see them; nothing is
-# billed or unlocked server-side. Changes made with /badge, /status, /banner
-# are saved to the local data file and override these values.
-[perks]
-# "TEXT:style" or { text = "...", style = "...", colour = "#hex" }
-# styles: static | blink | rainbow | pulse
-badges = ["NITRO:rainbow", "BOOST:pulse"]
-status = ":coffee: hacking in the terminal"
-animate = true                # F8 or /anim off to stop animation
-animation_interval = 0.35     # seconds per frame
-my_prefix = "»"               # shown before your own messages
-prefix = ""                   # shown before everyone else's
-colourful_nicks = true        # stable per-user colours
-divider = "─"                 # date divider character
-date_dividers = true
-banner = ""                   # ASCII banner at the top of each channel ("\n" for new lines)
-split_long = true             # >2000 chars -> sent as several messages
-max_long = 8000
-badges_in_chat = true
-
-[perks.nick_colours]          # username, display name or user id
-alice = "rainbow"
-echo = "gradient:#ff00cc:#3333ff"
-# "123456789012345678" = "#ffaa00"
-
-[emotes]
-style = "unicode"             # unicode | ascii  (:skull: -> 💀 or x_x)
-expand_on_send = true         # expand :shortcodes: before sending
-quick_reactions = [":fire:", ":skull:", ":joy:", ":thumbsup:", ":eyes:", ":heart:"]
-
-[emotes.custom]
-lgtm = "✅ LGTM"
-brb = "(brb ☕)"
-
-[emotes.stickers]
-duck = """
-  __
-<(o )___
- ( ._> /
-  `---'"""
-
-[macros]                      # /m <name> [extra]; vars: {me} {channel} {guild} {time} {date} {extra}
-gm = "доброе утро, {channel}! :coffee:"
-afk = "{me} отошёл до {extra} :wave:"
-ship = "ship it :rocket: ({date} {time})"
 
 [notify]
-level = "mentions"            # all | mentions | off
-bell = true                   # terminal bell (\x07); F9 or /bell off
-flash = true                  # highlight channel + toast
-dm_always = true
-keywords = ["kaori"]
+bell = true                # terminal bell on mentions / DMs
+level = "mentions"         # all | mentions | off
 
-[storage]
-# Bookmarks, local reactions, macros and perk overrides (JSON, chmod 600).
-# "" = ~/.local/share/xx-kaori/state.json, "none" = memory only. Env: XX_KAORI_DATA
-path = ""
-# Saved login sessions (tokens!). Dir 0700, file 0600. "none" = never save. Env: XX_KAORI_SESSION
-session = ""
-# Where login tokens are kept: auto (OS keyring if available) | keyring | file (0600 JSON)
-tokens = "auto"            # env XX_KAORI_TOKEN_STORE
+# «Terminal Nitro» — local, cosmetic perks. Only you see them; nothing is unlocked
+# server-side. Styles: static | blink | rainbow | pulse
+[perks]
+status = ":coffee: hacking in the terminal"
+badges = ["NITRO:rainbow", "BOOST:pulse"]

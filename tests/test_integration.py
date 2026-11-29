@@ -71,7 +71,10 @@ class FakeDiscord(BaseHTTPRequestHandler):
                                  self.headers.get("User-Agent"), body))
         if path == "/auth/login":
             if body.get("login") == "captcha@example.com":
-                return self._send(400, {"captcha_key": ["captcha-required"], "captcha_sitekey": "x"})
+                if body.get("captcha_key") == "P1_human-solved-token-42":
+                    return self._send(200, {"token": TOKEN})
+                return self._send(400, {"captcha_key": ["captcha-required"], "captcha_sitekey": "site-key-1",
+                                        "captcha_service": "hcaptcha"})
             if body.get("login") == "kaori@example.com" and body.get("password") == "hunter2":
                 return self._send(200, {"mfa": True, "ticket": "TICKET", "totp": True, "sms": False})
             return self._send(400, {"errors": {"login": {"_errors": [{"message": "Login or password is invalid."}]}}})
@@ -242,8 +245,8 @@ async def test_login_flows_and_session_file(discord, tmp_path):
     with pytest.raises(auth.LoginError, match="two-factor|2FA|login failed"):
         await auth.mfa_login(cfg, mfa.ticket, "000000")
     assert await auth.mfa_login(cfg, mfa.ticket, "123 456") == TOKEN
-    with pytest.raises(auth.CaptchaRequired, match="doesn't solve CAPTCHAs"):
-        await auth.password_login(cfg, "captcha@example.com", "x")
+    with pytest.raises(auth.CaptchaRequired, match="wasn't solved"):
+        await auth.password_login(cfg, "captcha@example.com", "x")  # no handler -> clear error
     with pytest.raises(auth.LoginError, match="Login or password is invalid"):
         await auth.password_login(cfg, "kaori@example.com", "nope")
 
@@ -443,7 +446,10 @@ async def test_ui_password_2fa_login(discord, tmp_path):
         screen.query_one("#login-user", Input).value = "captcha@example.com"
         screen.query_one("#login-pass", Input).value = "x"
         await pilot.click("#login-pass-btn")
-        assert await _wait(pilot, lambda: "CAPTCHA" in str(screen.query_one("#login-status").render()))
+        from xx_kaori.ui.captcha_screen import CaptchaScreen
+        assert await _wait(pilot, lambda: isinstance(app.screen, CaptchaScreen))
+        await pilot.press("escape")  # cancel the CAPTCHA -> login screen explains, nothing crashes
+        assert await _wait(pilot, lambda: "CAPTCHA cancelled" in str(screen.query_one("#login-status").render()))
         assert await _wait(pilot, lambda: not screen._busy)
         screen.query_one("#login-user", Input).value = "kaori@example.com"
         pw = screen.query_one("#login-pass", Input)
@@ -457,6 +463,36 @@ async def test_ui_password_2fa_login(discord, tmp_path):
         await pilot.press("enter")
         assert await _wait(pilot, lambda: not isinstance(app.screen, LoginScreen) and app.me is not None)
         assert app.me.username == "kaori" and sessions.current.token == TOKEN
+
+
+async def test_ui_login_with_captcha_solved_by_hand(discord, tmp_path, monkeypatch):
+    from xx_kaori.ui import captcha_screen
+    from xx_kaori.ui.app import KaoriApp
+    from xx_kaori.ui.captcha_screen import CaptchaScreen
+    from xx_kaori.ui.login import LoginScreen
+
+    monkeypatch.setattr(captcha_screen, "has_display", lambda: False)
+    monkeypatch.setattr(captcha_screen, "copy_text", lambda text: None)
+    cfg, _ = discord
+    sessions = auth.SessionStore(tmp_path / "s.json")
+    app = KaoriApp(cfg, sessions=sessions)
+    async with app.run_test(size=(150, 45)) as pilot:
+        await pilot.pause(0.2)
+        app.screen.query_one("#login-user", Input).value = "captcha@example.com"
+        pw = app.screen.query_one("#login-pass", Input)
+        pw.value = "whatever"
+        pw.focus()
+        await pilot.press("enter")
+        assert await _wait(pilot, lambda: isinstance(app.screen, CaptchaScreen))
+        assert "log in" in str(app.screen.query_one("#captcha-title").render())
+        box = app.screen.query_one("#captcha-token", Input)
+        box.value = "P1_human-solved-token-42"
+        box.focus()
+        await pilot.press("enter")
+        assert await _wait(pilot, lambda: not isinstance(app.screen, (LoginScreen, CaptchaScreen)) and app.me)
+        assert sessions.current.token == TOKEN
+        retried = [b for m, p, _, _, b in FakeDiscord.seen if p == "/auth/login" and b.get("captcha_key")]
+        assert retried and retried[-1]["captcha_key"] == "P1_human-solved-token-42"
 
 
 async def test_expired_saved_session_goes_back_to_login(discord, tmp_path):

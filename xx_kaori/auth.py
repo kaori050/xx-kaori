@@ -2,9 +2,10 @@
 
 * Token login: the token is checked with GET /users/@me before it is saved.
 * Email/phone + password login via POST /auth/login, with TOTP 2FA via
-  POST /auth/mfa/totp. If Discord answers with a CAPTCHA challenge or wants
-  SMS/WebAuthn/new-location verification, XX Kaori does NOT try to get around
-  it: it says so and points you to token login (which always works).
+  POST /auth/mfa/totp. If Discord answers with a CAPTCHA challenge, the
+  ``captcha_handler`` (the TUI's CAPTCHA dialog) lets *you* solve it and the
+  request is retried with your solution (see captcha.py). Nothing is solved
+  automatically. SMS/WebAuthn/new-location checks point you to token login.
 * Sessions live in ``~/.local/share/xx-kaori/session.json`` (dir 0700, file
   0600, atomic writes). Several accounts can be saved; one is active.
 
@@ -26,7 +27,7 @@ from typing import Any, Mapping
 
 from .config import Config
 from .models import Profile
-from .net.rest import ApiError, NetworkError, RestClient
+from .net.rest import ApiError, CaptchaHandler, CaptchaRequiredError, NetworkError, RestClient
 
 TOS_WARNING = (
     "Third-party clients for user accounts are against Discord's Terms of Service. "
@@ -41,7 +42,9 @@ class LoginError(RuntimeError):
 
 
 class CaptchaRequired(LoginError):
-    pass
+    def __init__(self, message: str, cancelled: bool = False) -> None:
+        super().__init__(message)
+        self.cancelled = cancelled
 
 
 @dataclass
@@ -80,14 +83,16 @@ def clean_token(raw: str) -> str:
 
 
 # --------------------------------------------------------------------------- API
-async def check_token(cfg: Config, token: str) -> Profile:
+async def check_token(cfg: Config, token: str, captcha_handler: CaptchaHandler | None = None) -> Profile:
     """Validate a token against API_BASE_URL/users/@me."""
     token = clean_token(token)
-    rest = RestClient(cfg, token)
+    rest = RestClient(cfg, token, captcha_handler)
     try:
         return await rest.me()
     except NetworkError as exc:
         raise LoginError(f"can't reach {cfg.api_host}: {exc}") from exc
+    except CaptchaRequiredError as exc:
+        raise _login_error(exc) from exc
     except ApiError as exc:
         if exc.status == 401:
             raise LoginError("token rejected (expired, revoked or mistyped)") from exc
@@ -97,12 +102,15 @@ async def check_token(cfg: Config, token: str) -> Profile:
 
 
 def _login_error(exc: ApiError) -> LoginError:
-    data = exc.data or {}
-    if data.get("captcha_key") or data.get("captcha_sitekey"):
+    if isinstance(exc, CaptchaRequiredError):
+        if exc.cancelled:
+            return CaptchaRequired("CAPTCHA cancelled — press Log in to try again, or use token login.",
+                                   cancelled=True)
         return CaptchaRequired(
-            "Discord asked for a CAPTCHA. XX Kaori doesn't solve CAPTCHAs — log in with a token "
-            "instead (Token tab), or log in once in a browser first and try again later."
+            "Discord wants a CAPTCHA and it wasn't solved (or was rejected/expired). Try again — "
+            "or log in once in a browser at discord.com and use token login."
         )
+    data = exc.data or {}
     errors = data.get("errors") or {}
     for field in ("login", "password", "code"):
         detail = errors.get(field, {}).get("_errors") if isinstance(errors.get(field), dict) else None
@@ -113,11 +121,13 @@ def _login_error(exc: ApiError) -> LoginError:
     return LoginError(f"login failed: {exc}")
 
 
-async def password_login(cfg: Config, login: str, password: str) -> str | MfaRequired:
-    """Returns a token, or MfaRequired if a second factor is needed."""
+async def password_login(cfg: Config, login: str, password: str,
+                         captcha_handler: CaptchaHandler | None = None) -> str | MfaRequired:
+    """Returns a token, or MfaRequired if a second factor is needed. A CAPTCHA challenge
+    is handed to ``captcha_handler`` and the login is retried with the solution."""
     if not login.strip() or not password:
         raise LoginError("enter your email/phone and password")
-    rest = RestClient(cfg)
+    rest = RestClient(cfg, captcha_handler=captcha_handler)
     try:
         data = await rest.login(login.strip(), password)
     except ApiError as exc:
@@ -130,18 +140,18 @@ async def password_login(cfg: Config, login: str, password: str) -> str | MfaReq
         other = [k for k in ("backup", "webauthn") if data.get(k)]
         return MfaRequired(str(data["ticket"]), bool(data.get("totp")), bool(data.get("sms")), other)
     if data.get("captcha_key") or data.get("captcha_sitekey"):
-        raise _login_error(ApiError(400, "captcha", 0, data))
+        raise CaptchaRequired("Discord still wants a CAPTCHA — try again or use token login")
     if data.get("suspended_user_token") or data.get("required_actions"):
         raise LoginError("Discord wants extra verification for this account — finish it in a browser, "
                          "then use token login")
     raise LoginError("unexpected login response — use token login instead")
 
 
-async def mfa_login(cfg: Config, ticket: str, code: str) -> str:
+async def mfa_login(cfg: Config, ticket: str, code: str, captcha_handler: CaptchaHandler | None = None) -> str:
     code = code.strip().replace(" ", "")
     if not re.fullmatch(r"\d{6}|[a-z0-9]{8}", code):
         raise LoginError("enter the 6-digit code from your authenticator app (or an 8-char backup code)")
-    rest = RestClient(cfg)
+    rest = RestClient(cfg, captcha_handler=captcha_handler)
     try:
         data = await rest.mfa_totp(ticket, code)
     except ApiError as exc:

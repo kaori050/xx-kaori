@@ -90,9 +90,13 @@ class LoginScreen(Screen[tuple[Profile, str]]):
         for btn in self.query(Button):
             btn.disabled = busy
 
+    @property
+    def _captcha_handler(self):
+        return getattr(self.app, "solve_captcha", None)
+
     async def _finish(self, token: str) -> None:
         self._status("checking the token with /users/@me …")
-        profile = await check_token(self.cfg, token)
+        profile = await check_token(self.cfg, token, self._captcha_handler)
         try:
             self.sessions.remember(profile, token)
         except OSError as exc:
@@ -112,10 +116,11 @@ class LoginScreen(Screen[tuple[Profile, str]]):
 
     @work(exclusive=True, group="login")
     async def login_with_password(self, login: str, password: str) -> None:
+        keep_password = False
         self._set_busy(True)
         self._status("logging in …")
         try:
-            result: Any = await password_login(self.cfg, login, password)
+            result: Any = await password_login(self.cfg, login, password, self._captcha_handler)
             if isinstance(result, MfaRequired):
                 if not result.totp:
                     methods = ", ".join(["sms"] * result.sms + result.other) or "unknown"
@@ -129,12 +134,16 @@ class LoginScreen(Screen[tuple[Profile, str]]):
             await self._finish(result)
         except CaptchaRequired as exc:
             self._status(str(exc), error=True)
-            self.query_one("#login-token", Input).focus()
+            keep_password = exc.cancelled  # let the user simply press "Log in" again
+            if not exc.cancelled:
+                self.query_one("#login-token", Input).focus()
         except LoginError as exc:
             self._status(str(exc), error=True)
         finally:
-            self.query_one("#login-pass", Input).value = ""
-            self._set_busy(False)
+            if self.is_attached and self.query("#login-pass"):  # screen may be gone after success
+                if not keep_password:
+                    self.query_one("#login-pass", Input).value = ""
+                self._set_busy(False)
 
     @work(exclusive=True, group="login")
     async def verify_mfa(self, code: str) -> None:
@@ -143,11 +152,12 @@ class LoginScreen(Screen[tuple[Profile, str]]):
             return
         self._set_busy(True)
         try:
-            await self._finish(await mfa_login(self.cfg, self._ticket, code))
+            await self._finish(await mfa_login(self.cfg, self._ticket, code, self._captcha_handler))
         except LoginError as exc:
             self._status(str(exc), error=True)
         finally:
-            self.query_one("#login-mfa", Input).value = ""
+            for box in self.query("#login-mfa"):
+                box.value = ""
             self._set_busy(False)
 
     # ------------------------------------------------------------- events

@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any
+import re
+from typing import Any, Awaitable, Callable
 from urllib.parse import quote, urlsplit
 
 import httpx
 
 from .. import __version__
+from ..captcha import CaptchaChallenge, CaptchaSolution
 from ..config import GATEWAY_QUERY, Config
 from ..models import Channel, Message, Profile
 from ..privacy import GUARD, BlockedConnectionError
@@ -32,6 +34,35 @@ class ApiError(RuntimeError):
         self.data = data if isinstance(data, dict) else {}
 
 
+class CaptchaRequiredError(ApiError):
+    """Discord wants a CAPTCHA and nobody solved it (no handler, cancelled, or too many tries)."""
+
+    def __init__(self, challenge: CaptchaChallenge, action: str, cancelled: bool = False) -> None:
+        reason = "cancelled" if cancelled else ("rejected/expired" if challenge.previous_rejected else "required")
+        super().__init__(400, f"CAPTCHA {reason} for: {action}", 0, {})
+        self.challenge = challenge
+        self.action = action
+        self.cancelled = cancelled
+
+
+# (challenge, human-readable action) -> solution, or None to cancel
+CaptchaHandler = Callable[[CaptchaChallenge, str], Awaitable["CaptchaSolution | None"]]
+
+
+def describe_action(method: str, path: str) -> str:
+    if path.startswith("auth/login"):
+        return "log in"
+    if path.startswith("auth/mfa"):
+        return "verify 2FA"
+    if re.fullmatch(r"channels/\d+/messages", path):
+        return "send a message" if method == "POST" else "load messages"
+    if re.fullmatch(r"channels/\d+/messages/\d+", path):
+        return {"PATCH": "edit a message", "DELETE": "delete a message"}.get(method, "message action")
+    if "/reactions/" in path:
+        return "react to a message"
+    return f"{method} {path}"
+
+
 class NetworkError(ApiError):
     """Could not reach API_BASE_URL at all (DNS, refused, TLS, timeout, blocked)."""
 
@@ -41,10 +72,13 @@ class NetworkError(ApiError):
 
 class RestClient:
     MAX_RETRIES = 3
+    MAX_CAPTCHA_ATTEMPTS = 3
 
-    def __init__(self, cfg: Config, token: str | None = None) -> None:
+    def __init__(self, cfg: Config, token: str | None = None,
+                 captcha_handler: CaptchaHandler | None = None) -> None:
         self.cfg = cfg
         self.token = token
+        self.captcha_handler = captcha_handler
         headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
         if token:
             headers["Authorization"] = token  # user tokens are sent as-is, no "Bot " prefix
@@ -65,9 +99,34 @@ class RestClient:
             raise BlockedConnectionError(f"request to {host!r} blocked by network guard")
 
     async def request(self, method: str, path: str, **kwargs: Any) -> Any:
+        """Send a request; if Discord answers with a CAPTCHA challenge, ask the handler
+        (a human in the TUI) for a solution and retry the *same* request with it."""
         path = path.lstrip("/")
         if urlsplit(path).scheme or path.startswith("/"):
             raise ValueError("absolute URLs are not allowed; paths are relative to API_BASE_URL")
+        action = describe_action(method, path)
+        solution: CaptchaSolution | None = None
+        for _ in range(self.MAX_CAPTCHA_ATTEMPTS + 1):
+            try:
+                return await self._request_once(method, path, solution, **kwargs)
+            except ApiError as exc:
+                challenge = CaptchaChallenge.from_response(exc.data)
+                if challenge is None:
+                    raise
+                if self.captcha_handler is None:
+                    raise CaptchaRequiredError(challenge, action) from exc
+                solution = await self.captcha_handler(challenge, action)
+                if solution is None:
+                    raise CaptchaRequiredError(challenge, action, cancelled=True) from exc
+                log.info("retrying %s with a CAPTCHA solution", action)
+        raise CaptchaRequiredError(challenge, action)
+
+    async def _request_once(self, method: str, path: str, solution: CaptchaSolution | None, **kwargs: Any) -> Any:
+        if solution is not None:
+            kwargs = dict(kwargs)
+            kwargs["headers"] = {**(kwargs.get("headers") or {}), **solution.headers()}
+            if path.startswith("auth/") and isinstance(kwargs.get("json"), dict):
+                kwargs["json"] = {**kwargs["json"], **solution.body_fields()}
         for attempt in range(self.MAX_RETRIES + 1):
             try:
                 resp = await self._client.request(method, path, **kwargs)

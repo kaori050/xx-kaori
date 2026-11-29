@@ -22,6 +22,13 @@ telemetry_enabled = false
 # announces can be contacted (env: STRICT_API_ONLY). false: no socket guard.
 strict_api_only = true
 
+[captcha]
+# When Discord asks for a CAPTCHA, YOU solve it; XX Kaori retries the action with your answer.
+auto_open_browser = true   # open the one-time page in a browser if a display exists (env AUTO_OPEN_CAPTCHA_BROWSER)
+helper = true              # serve that page on 127.0.0.1 (env XX_KAORI_CAPTCHA_HELPER)
+helper_port = 0            # 0 = random; fix it (e.g. 8765) for `ssh -N -L 8765:127.0.0.1:8765 host`
+timeout = 300              # seconds before the page expires ("New link" makes another)
+
 [ui]
 theme = "black"            # black | blue | green | any custom theme below
 # Border style for all panels: round heavy double solid ascii dashed tall thick wide panel ...

@@ -79,6 +79,7 @@ COMMANDS: list[tuple[str, str, str]] = [
     ("Look", "/termfont family <name>, size <n>", "set the wanted terminal font (saved)"),
     ("Look", "/termfont export [terminal], apply", "write snippet file / live size (kitty)"),
     ("App", "/privacy", "show telemetry status and allowed hosts"),
+    ("CAPTCHA", "(dialog appears by itself)", "solve in a browser / paste the token; Esc cancels the action"),
     ("App", "/quit", "exit"),
 ]
 

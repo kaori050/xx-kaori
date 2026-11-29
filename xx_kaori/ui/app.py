@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import time
@@ -20,6 +21,7 @@ from textual.widgets import Input, ListView
 from .. import fonts
 from ..fonts import console_mode_active
 from ..auth import SessionStore, remote_logout
+from ..captcha import CaptchaChallenge, CaptchaSolution
 from ..config import Config, ConfigError
 from ..config_writer import set_value
 from ..emotes import EmoteBook
@@ -33,6 +35,7 @@ from ..search import parse_query, search_channels, search_messages, snippet
 from ..store import Store
 from ..themes import THEME_ORDER, THEME_PREFIX, Palette, build_palettes, css_variables, next_theme, to_textual_theme
 from .render import MessageRenderer
+from .captcha_screen import CaptchaScreen
 from .login import LoginScreen
 from .screens import HelpScreen, PickerScreen
 from .widgets import ChannelItem, ComposerInput, GuildItem, MemberList, MessageLog, StatusBar, TopBar, TypingBar
@@ -99,7 +102,10 @@ class KaoriApp(App[None]):
         DISCORD_TOKEN / [api].token, else the saved session, else the login screen."""
         self.cfg = cfg
         self.backend: Backend | None = backend
-        self.backend_factory = backend_factory or (lambda token: DiscordBackend(cfg, token))
+        self.backend_factory = backend_factory or (lambda token: DiscordBackend(cfg, token, self.solve_captcha))
+        self._captcha_lock = asyncio.Lock()
+        self._input_lock = asyncio.Lock()
+        self.captcha_pending: CaptchaChallenge | None = None
         self.sessions = sessions if sessions is not None else SessionStore(None)
         self.offline = bool(getattr(backend, "offline", False))
         self.token: str | None = None
@@ -283,7 +289,7 @@ class KaoriApp(App[None]):
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         # Global shortcuts must not stack dialogs (e.g. Ctrl+K inside a picker).
-        if isinstance(self.screen, LoginScreen):
+        if isinstance(self.screen, (LoginScreen, CaptchaScreen)):
             return action in LOGIN_SAFE_ACTIONS
         if isinstance(self.screen, ModalScreen) and action not in MODAL_SAFE_ACTIONS:
             return False
@@ -344,6 +350,30 @@ class KaoriApp(App[None]):
             self.connect(token)
         else:
             self.show_login()
+
+    # ------------------------------------------------------------- CAPTCHA
+    async def solve_captcha(self, challenge: CaptchaChallenge, action: str) -> CaptchaSolution | None:
+        """CaptchaHandler for the REST client: ask the human, return their solution (or None).
+
+        Must be awaited from a worker / background task, never from the App's own message
+        handlers (the dialog needs the App's message loop to receive keystrokes)."""
+        async with self._captcha_lock:  # one dialog at a time
+            self.captcha_pending = challenge
+            self.notify(f"Discord wants a CAPTCHA to {action}", severity="warning", timeout=6)
+            future: asyncio.Future[CaptchaSolution | None] = asyncio.get_running_loop().create_future()
+
+            def done(result: CaptchaSolution | None) -> None:
+                if not future.done():
+                    future.set_result(result)
+
+            self.push_screen(CaptchaScreen(self.cfg, challenge, action), done)
+            try:
+                result = await future
+            finally:
+                self.captcha_pending = None
+            if result is None:
+                self.notify(f"CAPTCHA cancelled — {action} was not done", severity="warning")
+            return result
 
     # ------------------------------------------------------------- account lifecycle
     def show_login(self, notice: str = "") -> None:
@@ -728,13 +758,22 @@ class KaoriApp(App[None]):
 
     # ------------------------------------------------------------- sending
     @on(Input.Submitted, "#composer")
-    async def _submitted(self, event: Input.Submitted) -> None:
+    def _submitted(self, event: Input.Submitted) -> None:
         text = event.value.strip()
         event.input.value = ""
         if not text:
             return
         if isinstance(event.input, ComposerInput):
             event.input.remember(text)
+        # Run in a worker: a CAPTCHA dialog may need to wait for the human, and the App's
+        # message loop must stay free meanwhile. The lock keeps messages in order.
+        self.run_worker(self.process_input(text), group="input", exit_on_error=False)
+
+    async def process_input(self, text: str) -> None:
+        async with self._input_lock:
+            await self._process_input(text)
+
+    async def _process_input(self, text: str) -> None:
         if self.editing is not None and not text.startswith("/"):
             await self.finish_edit(text)
             return

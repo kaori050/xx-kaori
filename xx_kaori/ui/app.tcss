@@ -132,7 +132,7 @@ ListItem.mention {
 }
 
 /* ---- modal dialogs (help, pickers) ---- */
-HelpScreen, PickerScreen {
+HelpScreen, PickerScreen, CaptchaScreen {
     align: center middle;
     background: $background 60%;
 }
@@ -255,4 +255,42 @@ LoginScreen {
 #login-status {
     margin-top: 1;
     height: auto;
+}
+
+/* ---- CAPTCHA dialog ---- */
+#captcha-box {
+    width: 100;
+    max-width: 96%;
+    height: auto;
+    padding: 1 2;
+}
+
+#captcha-title {
+    color: $warning;
+}
+
+#captcha-info {
+    color: $xk-muted;
+    margin-bottom: 1;
+}
+
+#captcha-url {
+    color: $xk-accent;
+    height: auto;
+}
+
+#captcha-status {
+    margin: 1 0;
+    height: auto;
+}
+
+#captcha-box Input {
+    width: 1fr;
+    border: tall $xk-border;
+    background: $xk-surface;
+}
+
+#captcha-box Button {
+    margin-right: 1;
+    min-width: 12;
 }

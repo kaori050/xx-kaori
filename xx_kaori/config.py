@@ -22,6 +22,10 @@ without an override.  Keys accepted from env / .env:
     XX_KAORI_BELL                    true/false: terminal bell on mentions
     XX_KAORI_SESSION                 session file (default ~/.local/share/xx-kaori/session.json)
     XX_KAORI_CONSOLE                 auto | on | off — plain-TTY safe rendering
+    AUTO_OPEN_CAPTCHA_BROWSER        true (default) / false — open the CAPTCHA page in a browser
+                                     when a display is available
+    XX_KAORI_CAPTCHA_HELPER          true/false — serve the one-time CAPTCHA page on 127.0.0.1
+    XX_KAORI_CAPTCHA_PORT            port for that page (0 = random; set it for SSH tunnels)
 """
 
 from __future__ import annotations
@@ -73,6 +77,11 @@ class Config:
     strict_api_only: bool = True
     session_file: str = ""     # "" = default location, "none" = never save the session
     console_mode: str = "auto"
+    # CAPTCHA handling (see captcha.py): a human solves it, XX Kaori retries the request
+    auto_open_captcha_browser: bool = True
+    captcha_helper: bool = True
+    captcha_helper_port: int = 0
+    captcha_timeout: float = 300.0
     theme: str = "black"
     border: str = "round"
     message_limit: int = 50
@@ -140,6 +149,10 @@ class Config:
             raise ConfigError(f"console_mode={self.console_mode!r}; expected one of {CONSOLE_MODES}")
         if self.border not in VALID_BORDERS:
             raise ConfigError(f"border={self.border!r}; expected one of {VALID_BORDERS}")
+        if not 0 <= self.captcha_helper_port <= 65535:
+            raise ConfigError("captcha helper port must be 0..65535")
+        if not 30 <= self.captcha_timeout <= 3600:
+            raise ConfigError("captcha timeout must be 30..3600 seconds")
         if not 1 <= self.message_limit <= 100:
             raise ConfigError("message_limit must be between 1 and 100")
 
@@ -226,6 +239,19 @@ def _apply_toml(cfg: Config, data: Mapping[str, Any]) -> None:
     if not isinstance(macros, Mapping):
         raise ConfigError("[macros] must be a table of name = \"text\"")
     cfg.macros.update({str(k).lower(): str(v) for k, v in macros.items()})
+    cap = data.get("captcha", {})
+    if not isinstance(cap, Mapping):
+        raise ConfigError("[captcha] must be a table")
+    if "auto_open_browser" in cap:
+        cfg.auto_open_captcha_browser = parse_bool(cap["auto_open_browser"], "auto_open_browser")
+    if "AUTO_OPEN_CAPTCHA_BROWSER" in data:
+        cfg.auto_open_captcha_browser = parse_bool(data["AUTO_OPEN_CAPTCHA_BROWSER"], "AUTO_OPEN_CAPTCHA_BROWSER")
+    if "helper" in cap:
+        cfg.captcha_helper = parse_bool(cap["helper"], "helper")
+    if "helper_port" in cap:
+        cfg.captcha_helper_port = int(cap["helper_port"])
+    if "timeout" in cap:
+        cfg.captcha_timeout = float(cap["timeout"])
     fonts = data.get("fonts", {})
     if not isinstance(fonts, Mapping):
         raise ConfigError("[fonts] must be a table")
@@ -269,6 +295,12 @@ def _apply_env(cfg: Config, env: Mapping[str, str]) -> None:
         cfg.session_file = env["XX_KAORI_SESSION"]
     if env.get("XX_KAORI_CONSOLE"):
         cfg.console_mode = env["XX_KAORI_CONSOLE"]
+    if "AUTO_OPEN_CAPTCHA_BROWSER" in env:
+        cfg.auto_open_captcha_browser = parse_bool(env["AUTO_OPEN_CAPTCHA_BROWSER"], "AUTO_OPEN_CAPTCHA_BROWSER")
+    if "XX_KAORI_CAPTCHA_HELPER" in env:
+        cfg.captcha_helper = parse_bool(env["XX_KAORI_CAPTCHA_HELPER"], "XX_KAORI_CAPTCHA_HELPER")
+    if env.get("XX_KAORI_CAPTCHA_PORT"):
+        cfg.captcha_helper_port = int(env["XX_KAORI_CAPTCHA_PORT"])
     if env.get("XX_KAORI_THEME"):
         cfg.theme = env["XX_KAORI_THEME"]
     if env.get("XX_KAORI_BORDER"):

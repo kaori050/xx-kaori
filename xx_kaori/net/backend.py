@@ -38,7 +38,7 @@ from ..models import (
 from ..permissions import visible_channels
 from ..privacy import GUARD
 from .gateway import GatewayClient
-from .rest import ApiError, RestClient
+from .rest import ApiError, CaptchaHandler, RestClient
 
 log = logging.getLogger(__name__)
 
@@ -80,12 +80,12 @@ class DiscordBackend:
     offline = False
     READY_TIMEOUT = 30.0
 
-    def __init__(self, cfg: Config, token: str) -> None:
+    def __init__(self, cfg: Config, token: str, captcha_handler: CaptchaHandler | None = None) -> None:
         if not token:
             raise ValueError("no account token — log in first")
         self.cfg = cfg
         self.token = token
-        self.rest = RestClient(cfg, token)
+        self.rest = RestClient(cfg, token, captcha_handler)
         self.gateway: GatewayClient | None = None
         self.profile: Profile | None = None
         self._sink: EventSink | None = None

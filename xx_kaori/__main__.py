@@ -100,6 +100,7 @@ def main(argv: list[str] | None = None) -> int:
     from pathlib import Path
 
     from .auth import SessionStore, default_session_path
+    from .vault import make_vault
 
     if cfg.session_file.lower() == "none":
         session_path = None
@@ -107,7 +108,12 @@ def main(argv: list[str] | None = None) -> int:
         session_path = Path(cfg.session_file).expanduser()
     else:
         session_path = default_session_path(ORIGINAL_ENV)
-    sessions = SessionStore(session_path)
+    try:
+        vault = make_vault(cfg.token_store)
+    except Exception as exc:
+        print(f"xx-kaori: token storage {cfg.token_store!r} unavailable: {exc}", file=sys.stderr)
+        return 2
+    sessions = SessionStore(session_path, vault)
 
     if args.logout:
         n = len(sessions.accounts)
@@ -129,6 +135,9 @@ def main(argv: list[str] | None = None) -> int:
                                           if current else "not logged in — the login screen will open"))
         print(f"token override     = {'DISCORD_TOKEN set' if cfg.token else 'none'}")
         print(f"session file       = {session_path or 'memory only'}")
+        print(f"token storage      = {vault.name}")
+        print(f"images / media CDN = {cfg.images} / "
+              + (", ".join(cfg.media_hosts) if cfg.media_enabled else "off"))
         print(f"console mode       = {cfg.console_mode}")
         print(f"theme / border     = {cfg.theme} / {cfg.border}")
         print(f"font style         = {cfg.font_style}")
@@ -143,6 +152,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.demo or cfg.strict_api_only:
         lock_down([] if args.demo else cfg.allowed_hosts)
 
+    from .media import default_cache_dir
     from .net.backend import DemoBackend
     from .store import Store, default_data_path
     from .ui.app import KaoriApp
@@ -156,7 +166,8 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         backend = DemoBackend(cfg) if args.demo else None  # None -> saved session or login screen
-        app = KaoriApp(cfg, backend, Store(data_path), sessions=sessions)
+        media_dir = None if data_path is None else default_cache_dir(ORIGINAL_ENV)
+        app = KaoriApp(cfg, backend, Store(data_path), sessions=sessions, media_dir=media_dir)
     except ValueError as exc:
         print(f"xx-kaori: {exc}", file=sys.stderr)
         return 2

@@ -44,10 +44,10 @@ class AudioSupport:
 
     def reason(self) -> str:
         if not self.sounddevice:
-            return "no audio stack (pip install sounddevice) — monitoring mode"
+            return "no sound: audio stack missing (pip install sounddevice)"
         if not self.devices_available:
-            return "no audio devices on this machine — monitoring mode"
-        return "voice audio transport (Opus/UDP + DAVE E2EE) isn't implemented yet — monitoring mode"
+            return "no sound: no audio devices on this machine"
+        return "no sound: voice audio (Opus/UDP + DAVE E2EE) isn't implemented yet"
 
 
 def detect_audio() -> AudioSupport:
@@ -125,12 +125,14 @@ class VoiceRoster:
 
 
 def state_icons(s: VoiceState, ascii_only: bool = False) -> str:
-    if ascii_only:
-        icons = ("[deaf]" if s.deafened else "") + ("[mute]" if s.muted and not s.deafened else "")
-        icons += "[live]" if s.streaming else ""
-        icons += "[cam]" if s.video else ""
-        return icons
-    icons = ("🔇" if s.deafened else "") + ("🎙̸" if s.muted and not s.deafened else "")
-    icons += "📺" if s.streaming else ""
-    icons += "📷" if s.video else ""
-    return icons
+    """Plain words read better than emoji in a terminal: (deafened) (muted) (live) (camera)."""
+    parts = []
+    if s.deafened:
+        parts.append("deaf" if ascii_only else "deafened")
+    elif s.muted:
+        parts.append("muted")
+    if s.streaming:
+        parts.append("live")
+    if s.video:
+        parts.append("cam" if ascii_only else "camera")
+    return " ".join(f"({p})" for p in parts)

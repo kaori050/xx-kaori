@@ -3,17 +3,16 @@
 import asyncio
 import io
 import tomllib
-from pathlib import Path
 
 import pytest
 from PIL import Image
 from rich.console import Console
-from textual.widgets import Input, RadioSet, Switch
+from textual.widgets import Input
 
 from xx_kaori import media
 from xx_kaori.auth import SessionStore
 from xx_kaori.config import Config, ConfigError, load_config
-from xx_kaori.models import Channel, Message, Profile, User, VoiceState
+from xx_kaori.models import Message, Profile, User, VoiceState
 from xx_kaori.net.backend import DemoBackend
 from xx_kaori.privacy import GUARD, NetworkGuard, lock_down
 from xx_kaori.vault import FileVault, KeyringVault, make_vault
@@ -131,7 +130,8 @@ def test_voice_session_and_roster():
     assert [s.name for s in r.in_channel("c")] == ["Amy", "Bob"]
     r.update(VoiceState("1", None, "g"))
     assert [s.name for s in r.in_channel("c")] == ["Amy"] and r.channel_of("3") == "x"
-    assert state_icons(r.in_channel("c")[0], ascii_only=True) == "[deaf][live]"
+    assert state_icons(r.in_channel("c")[0], ascii_only=True) == "(deaf) (live)"
+    assert state_icons(r.in_channel("c")[0]) == "(deafened) (live)"
     v = VoiceState.from_json({"user_id": "5", "channel_id": "c", "self_mute": True, "mute": False,
                               "member": {"nick": "Neo", "user": {"id": "5", "username": "neo"}}})
     assert v.name == "Neo" and v.muted and not v.deafened
@@ -139,7 +139,7 @@ def test_voice_session_and_roster():
 
 def test_detect_audio_never_crashes():
     a = detect_audio()
-    assert not a.transport and "monitoring mode" in a.reason()
+    assert not a.transport and a.reason().startswith("no sound")
 
 
 # ------------------------------------------------------------------ vault
@@ -271,7 +271,6 @@ async def test_hints_navigation_context_keys_and_media_viewer():
         GUARD.uninstall()
 
 
-@pytest.mark.xfail(reason="known bug: after switching theme in Settings, later radio changes are not applied", strict=False)
 async def test_settings_screen_applies_and_saves(tmp_path):
     from xx_kaori.ui.settings_screen import SettingsScreen
 
@@ -284,33 +283,44 @@ async def test_settings_screen_applies_and_saves(tmp_path):
             await pilot.press("s")
             assert isinstance(app.screen, SettingsScreen)
             screen = app.screen
-            screen.query_one("#opt-theme-2").value = True       # Green
-            await pilot.pause(0.1)
-            assert app.theme_name == "green"
-            for bid in ("#opt-density-1", "#opt-images-2", "#opt-font-3"):  # Compact, Hide, Retro ASCII
-                screen.query_one(bid).value = True
-                await pilot.pause(0.15)
-            assert app.renderer.compact and app.renderer.images == "hide" and app.typo.name == "retro-ascii"
-            # XOR without a key is refused, with a key it arms default encryption
-            screen.query_one("#opt-default_encryption-2").value = True
-            await pilot.pause(0.1)
+            async def choose(bid):  # real clicks, like a user
+                await pilot.click(bid)
+                await pilot.pause(0.05)
+
+            await choose("#opt-theme-2")                            # Green
+            assert await _wait(pilot, lambda: app.theme_name == "green")
+            for bid, done in (("#opt-density-1", lambda: app.renderer.compact),
+                              ("#opt-font-3", lambda: app.typo.name == "retro-ascii")):
+                await choose(bid)
+                assert await _wait(pilot, done), bid
+            await pilot.click("#--content-tab-tab-chat")            # click the tab header
+            await pilot.pause(0.2)
+            await choose("#opt-images-2")                           # Hide
+            assert await _wait(pilot, lambda: app.renderer.images == "hide")
+            # XOR without a key is refused (radio snaps back to Off); with a key it arms encryption
+            await choose("#opt-default_encryption-2")
+            await pilot.pause(0.2)
             assert app.cfg.default_encryption == "off"
+            assert screen.query_one("#opt-default_encryption-0").value  # reverted
             screen.query_one("#xor-key", Input).value = "k3y"
             await pilot.click("#save-xor")
-            screen.query_one("#opt-default_encryption-0").value = True
-            await pilot.pause(0.05)
-            screen.query_one("#opt-default_encryption-2").value = True
             await pilot.pause(0.1)
-            assert app.cfg.default_encryption == "xor" and app.cipher.status().startswith("ENC:XOR")
-            screen.query_one("#sw-bell", Switch).value = False
-            screen.query_one("#sw-auto_open_captcha_browser", Switch).value = False
-            await pilot.pause(0.1)
-            assert not app.notifier.bell and not app.cfg.auto_open_captcha_browser
-            screen.query_one("#api-url", Input).value = "ftp://nope"
-            await pilot.click("#save-api")
+            await choose("#opt-default_encryption-2")
+            assert await _wait(pilot, lambda: app.cfg.default_encryption == "xor")
+            assert app.cipher.status().startswith("ENC:XOR")
+            await choose("#sw-bell")
+            assert await _wait(pilot, lambda: not app.notifier.bell)
+            await pilot.click("#--content-tab-tab-net")
+            await pilot.pause(0.2)
+            await choose("#sw-auto_open_captcha_browser")
+            assert await _wait(pilot, lambda: not app.cfg.auto_open_captcha_browser)
+            api = screen.query_one("#api-url", Input)
+            api.focus()
+            api.value = "ftp://nope"
+            await pilot.press("enter")
             assert app.cfg.api_base_url == "https://discord.com/api/v10"   # invalid -> refused
-            screen.query_one("#api-url", Input).value = "https://chat.example.org/api/v9/"
-            await pilot.click("#save-api")
+            api.value = "https://chat.example.org/api/v9/"
+            await pilot.press("enter")
             assert app.cfg.api_base_url == "https://chat.example.org/api/v9"
             await pilot.press("escape")
         text = (tmp_path / "config.toml").read_text()

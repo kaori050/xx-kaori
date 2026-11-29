@@ -116,40 +116,58 @@ class SettingsScreen(Screen[None]):
                     yield Static("", id="net-status", classes="set-note")
 
     # ------------------------------------------------------------- events
-    def _apply(self, setting: str, value: Any) -> None:
+    def _apply(self, setting: str, value: Any) -> bool:
         apply = getattr(self.app, "apply_setting", None)
         if apply is None:
-            return
+            return False
         error = apply(setting, value)
         if error:
             self.notify(error, severity="error")
-        else:
-            self.values[setting] = value
+            return False
+        self.values[setting] = value
+        return True
+
+    def _revert_radio(self, setting: str) -> None:
+        """Put the radio back on the value that is actually in effect."""
+        current = self.values.get(setting)
+        for bid, (s, v) in self._ids.items():
+            if s == setting and v == current:
+                self.query_one(f"#{bid}", RadioButton).value = True
 
     @on(RadioSet.Changed)
     def _radio_changed(self, event: RadioSet.Changed) -> None:
         bid = event.pressed.id or ""
         if bid in self._ids:
             setting, value = self._ids[bid]
-            if self.values.get(setting) != value:
-                self._apply(setting, value)
+            if self.values.get(setting) != value and not self._apply(setting, value):
+                self.call_after_refresh(self._revert_radio, setting)
 
     @on(Switch.Changed)
     def _switch_changed(self, event: Switch.Changed) -> None:
         setting = (event.switch.id or "").removeprefix("sw-")
         if setting in SWITCHES and bool(self.values.get(setting)) != event.value:
-            self._apply(setting, event.value)
+            if not self._apply(setting, event.value):
+                event.switch.value = bool(self.values.get(setting))
 
     @on(Button.Pressed, "#save-xor")
     def _save_xor(self) -> None:
         self._apply("default_xor_key", self.query_one("#xor-key", Input).value.strip())
 
+    @on(Input.Submitted, "#xor-key")
+    def _xor_enter(self, event: Input.Submitted) -> None:
+        event.stop()
+        self._save_xor()
+
+    @on(Input.Submitted, "#api-url")
     @on(Button.Pressed, "#save-api")
     @on(Button.Pressed, "#save-api-now")
-    def _save_api(self, event: Button.Pressed) -> None:
+    def _save_api(self, event: Button.Pressed | Input.Submitted) -> None:
+        if isinstance(event, Input.Submitted):
+            event.stop()
         value = self.query_one("#api-url", Input).value.strip().rstrip("/")
         self._apply("api_base_url", value)
-        if event.button.id == "save-api-now" and self.values.get("api_base_url") == value:
+        button_id = getattr(getattr(event, "button", None), "id", None)
+        if button_id == "save-api-now" and self.values.get("api_base_url") == value:
             reconnect = getattr(self.app, "reconnect_soon", None)
             if reconnect:
                 reconnect()

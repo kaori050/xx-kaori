@@ -530,6 +530,7 @@ async def test_network_errors_do_not_crash(tmp_path):
 def run_cli(*args, env_extra=None, cwd=None):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("DISCORD_", "XX_KAORI_", "TELEMETRY", "STRICT", "API_BASE"))}
+    env["XX_KAORI_TOKEN_STORE"] = "file"  # never touch the real OS keychain from tests
     env.update(env_extra or {})
     return subprocess.run([sys.executable, "-m", "xx_kaori", *args], capture_output=True, text=True,
                           env=env, cwd=cwd, timeout=60)

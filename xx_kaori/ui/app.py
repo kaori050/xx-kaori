@@ -649,7 +649,7 @@ class KaoriApp(App[None]):
             self.roster.update(VoiceState(self.me.id, channel.id, channel.guild_id, session.self_mute,
                                           session.self_deaf, name=self.me.display))
         self._refresh_voice()
-        self.notify(f"joined {channel.label} in monitoring mode — {self.audio.reason()}", timeout=6)
+        self.notify(f"joined {channel.label} in monitoring mode ({self.audio.reason()})", timeout=6)
 
     def action_voice(self) -> None:
         if self.voice is not None:

@@ -35,9 +35,31 @@ theme = "black"            # black | blue | green | any custom theme below
 border = "round"
 message_limit = 50         # messages fetched per channel (1..100)
 log_file = ""              # local debug log; empty = no logging
+density = "normal"         # normal | compact   (or: Settings → Appearance)
+images = "auto"            # auto (colour previews) | ascii | hide   (env XX_KAORI_IMAGES)
 # Plain Linux VT / serial console (no X11/Wayland): ASCII symbols, no animation.
 # auto = when TERM=linux/vt100/…   (env: XX_KAORI_CONSOLE)
 console_mode = "auto"
+
+[chat]
+gif_autoplay = true        # play GIFs in the full-screen viewer automatically
+default_encryption = "off" # off | rot13 | xor | base64 — fun encryption for every message you send
+default_xor_key = ""       # needed when default_encryption = "xor"
+
+[media]
+# Images/GIFs are downloaded from Discord's media CDN — the only hosts besides
+# API_BASE_URL + gateway that XX Kaori contacts, and only while this is on.
+load = true                # env XX_KAORI_LOAD_MEDIA
+hosts = ["cdn.discordapp.com", "media.discordapp.net", "*.discordapp.net"]
+gif_dir = ""               # your local GIF folder ("" = ~/.local/share/xx-kaori/gifs)
+
+[voice]
+# Voice channels run in monitoring mode (join/leave, mute/deafen flags, who's there);
+# audio transport isn't implemented yet. These are saved for when it is.
+input = "default"
+output = "default"
+volume = 100               # 0..200
+activation = "voice"       # voice | ptt
 
 [fonts]
 # In-app typography (instant switch: F10 / Ctrl+O, /font <style>, /fonts to preview)
@@ -137,3 +159,5 @@ keywords = ["kaori"]
 path = ""
 # Saved login sessions (tokens!). Dir 0700, file 0600. "none" = never save. Env: XX_KAORI_SESSION
 session = ""
+# Where login tokens are kept: auto (OS keyring if available) | keyring | file (0600 JSON)
+tokens = "auto"            # env XX_KAORI_TOKEN_STORE

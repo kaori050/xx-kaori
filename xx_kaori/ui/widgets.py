@@ -2,21 +2,23 @@
 
 from __future__ import annotations
 
-from datetime import date
-
 from rich.text import Text
 from textual.binding import Binding
-from textual.widgets import Input, Label, ListItem, RichLog, Static
+from textual.widgets import Input, Label, ListItem, ListView, Static
 
 from ..config import Symbols
 from textual.containers import VerticalScroll
-from textual.message import Message as TMessage
 
-from ..models import DM_GUILD_ID, Channel, Guild, Member, Message
+from ..models import DM_GUILD_ID, Channel, Guild, Member
 from ..fonts import FontStyle
 from ..perks import Badge, render_badges
 from ..themes import Palette
-from .render import MessageRenderer
+
+
+class ChannelList(ListView):
+    """Channel column. Extra key: R = mark the highlighted channel as read."""
+
+    BINDINGS = [Binding("r", "app.mark_read", "Mark read", show=False)]
 
 
 class GuildItem(ListItem):
@@ -45,6 +47,7 @@ class ChannelItem(ListItem):
         self.symbols = symbols
         self.unread = False
         self.mention = False
+        self.voice_lines: list[str] = []
         self._label = Label(self._text(), markup=False)
         super().__init__(self._label, classes="category" if channel.is_category else "")
         self.disabled = channel.is_category
@@ -53,10 +56,26 @@ class ChannelItem(ListItem):
         s, c = self.symbols, self.channel
         if c.is_category:
             return f"{s.category} {c.label.upper()}"
-        prefix = s.voice_channel if c.is_voice else (s.dm if c.guild_id == DM_GUILD_ID else s.text_channel)
-        indent = "  " if c.parent_id else ""
+        if c.is_voice:
+            prefix = s.voice_channel
+        elif c.is_thread:
+            prefix = s.thread
+        elif c.is_group_dm:
+            prefix = s.group_dm
+        else:
+            prefix = s.dm if c.guild_id == DM_GUILD_ID else s.text_channel
+        indent = "    " if c.is_thread else ("  " if c.parent_id else "")
         marker = " (!)" if self.mention else (f" {s.unread}" if self.unread else "")
-        return f"{indent}{prefix} {c.label}{marker}"
+        count = f" ({len(self.voice_lines)})" if self.voice_lines else ""
+        text = f"{indent}{prefix} {c.label}{count}{marker}"
+        for line in self.voice_lines:
+            text += f"\n{indent}    {s.voice_user} {line}"
+        return text
+
+    def set_voice(self, lines: list[str]) -> None:
+        if lines != self.voice_lines:
+            self.voice_lines = lines
+            self._label.update(self._text())
 
     def set_unread(self, unread: bool) -> None:
         self.unread = unread
@@ -73,68 +92,9 @@ class ChannelItem(ListItem):
         self._label.update(self._text())
 
 
-class MessageLog(RichLog):
-    """Scrollback for the active channel; all styling comes from ``renderer``.
+from .message_list import MessageLog  # noqa: E402,F401  (re-exported)
 
-    Scrolling to the very top (or pressing Home) asks the app for older history.
-    """
-
-    BINDINGS = [Binding("home", "older", "Older messages", show=False)]
-
-    class ReachedTop(TMessage):
-        pass
-
-    def action_older(self) -> None:
-        self.scroll_home(animate=False)
-        self.post_message(self.ReachedTop())
-
-    def watch_scroll_y(self, old: float, new: float) -> None:
-        super().watch_scroll_y(old, new)
-        if new <= 0 < old and self.virtual_size.height > self.size.height:
-            self.post_message(self.ReachedTop())
-
-    def __init__(self, renderer: MessageRenderer, **kwargs) -> None:
-        super().__init__(
-            wrap=True, markup=False, highlight=False, auto_scroll=True, min_width=20, **kwargs
-        )
-        self.renderer = renderer
-        self._messages: list[Message] | None = None
-        self._last_day: date | None = None
-        self._last_width = 0
-
-    def on_resize(self) -> None:
-        # Lines are wrapped at write time, so re-wrap when the pane width changes.
-        width = self.scrollable_content_region.width
-        if width != self._last_width:
-            self._last_width = width
-            self.renderer.width = max(20, width - 2)
-            if self._messages is not None:
-                self.render_all(self._messages)
-
-    def render_all(self, messages: list[Message]) -> None:
-        self._messages = messages
-        if self.scrollable_content_region.width > 0:
-            self.renderer.width = max(20, self.scrollable_content_region.width - 2)
-        self.clear()
-        for line in self.renderer.channel(messages):
-            self.write(line)
-        self._last_day = messages[-1].timestamp.astimezone().date() if messages else None
-
-    def append_message(self, msg: Message) -> None:
-        day = msg.timestamp.astimezone().date()
-        if self.renderer.perks.date_dividers and day != self._last_day:
-            self.write(self.renderer.date_divider(day))
-        self._last_day = day
-        self.write(self.renderer.message(msg))
-
-    def system(self, text: str, error: bool = False) -> None:
-        p = self.renderer.palette
-        self.write(Text(f"-- {text}", style=p.error if error else p.muted))
-
-    def block(self, title: str, body: str) -> None:
-        p = self.renderer.palette
-        self.write(Text(f"-- {title}", style=f"bold {p.accent}"))
-        self.write(Text(body, style=p.text))
+__all__ = ["MessageLog"]
 
 
 class ComposerInput(Input):
@@ -148,8 +108,11 @@ class ComposerInput(Input):
 
     def action_cancel_mode(self) -> None:
         cancel = getattr(self.app, "cancel_compose_mode", None)
-        if cancel is not None:
-            cancel()
+        if cancel is not None and cancel():
+            return
+        log = self.app.query("#messages")
+        if log:
+            log.first().focus()  # Esc in an empty composer jumps to the message list
     MAX_HISTORY = 100
 
     def __init__(self, **kwargs) -> None:
@@ -180,6 +143,11 @@ class ComposerInput(Input):
 
 
 class TopBar(Static):
+    def on_click(self) -> None:
+        action = getattr(self.app, "action_accounts", None)
+        if action is not None:
+            action()
+
     def show(
         self,
         *,
@@ -270,6 +238,44 @@ class MemberList(VerticalScroll):
         if not members:
             t.append("no member list for this channel", style=f"italic {palette.muted}")
         self.query_one("#member-text", Static).update(t)
+
+
+class VoicePanel(Static):
+    """Shown while you're in a voice channel."""
+
+    def show_session(self, session, members: list[str], palette: Palette) -> None:
+        if session is None:
+            self.display = False
+            return
+        self.display = True
+        t = Text()
+        t.append(" VOICE ", style=f"bold {palette.background} on {palette.success}")
+        t.append(f" {session.channel_name}  ", style=f"bold {palette.text}")
+        t.append(f"{session.status}", style=palette.warning if session.status == "monitoring" else palette.muted)
+        if session.detail:
+            t.append(f" — {session.detail}", style=palette.muted)
+        t.append("\n")
+        for key, label, on in (("M", "Mic", not session.self_mute), ("D", "Sound", not session.self_deaf)):
+            t.append(f"[{key}] ", style=f"bold {palette.accent}")
+            t.append(f"{label}: {'on' if on else 'off'}  ", style=palette.success if on else palette.error)
+        t.append("[P] ", style=f"bold {palette.accent}")
+        t.append(f"{'Push-to-talk' if session.activation == 'ptt' else 'Voice activity'}  ", style=palette.text)
+        t.append("[L] ", style=f"bold {palette.accent}")
+        t.append("Leave   ", style=palette.text)
+        t.append("in channel: ", style=palette.muted)
+        t.append(", ".join(members) or "just you", style=palette.text)
+        self.update(t)
+
+
+class HintBar(Static):
+    """Bottom line: the keys that make sense right now."""
+
+    def show_hints(self, hints: list[tuple[str, str]], palette: Palette) -> None:
+        t = Text()
+        for key, label in hints:
+            t.append(f"[{key}]", style=f"bold {palette.accent}")
+            t.append(f" {label}  ", style=palette.text)
+        self.update(t)
 
 
 class StatusBar(Static):

@@ -294,3 +294,162 @@ LoginScreen {
     margin-right: 1;
     min-width: 12;
 }
+
+/* ---- message list (selectable) ---- */
+MessageLog {
+    height: 1fr;
+    background: $xk-surface;
+    padding: 0 1;
+    scrollbar-size-vertical: 1;
+}
+
+MessageLog > MessageItem {
+    background: $xk-surface;
+    padding: 0;
+    height: auto;
+}
+
+MessageLog > MessageItem.gap {
+    margin-top: 1;
+}
+
+MessageLog > MessageItem.-highlight {
+    background: $xk-surface;
+}
+
+MessageLog:focus > MessageItem.-highlight {
+    background: $xk-selection-bg;
+}
+
+MessageItem .msg-body {
+    height: auto;
+    width: 1fr;
+}
+
+MessageItem .msg-media {
+    height: auto;
+    margin-left: 6;
+}
+
+#hints {
+    height: 1;
+    background: $xk-panel;
+    padding: 0 1;
+}
+
+#voice-panel {
+    height: auto;
+    max-height: 3;
+    background: $xk-panel;
+    border-top: solid $xk-border;
+    padding: 0 1;
+}
+
+/* ---- dialogs ---- */
+SettingsScreen, MediaViewer {
+    background: $background;
+}
+
+AccountsScreen, PromptScreen, FilePickerScreen, GifPickerScreen {
+    align: center middle;
+    background: $background 60%;
+}
+
+#settings-title {
+    padding: 0 1;
+    color: $xk-accent;
+}
+
+#settings-tabs {
+    height: 1fr;
+}
+
+.set-h {
+    margin-top: 1;
+    color: $xk-accent;
+}
+
+.set-note {
+    color: $xk-muted;
+}
+
+.switch-row {
+    height: auto;
+    margin: 0 0 0 0;
+}
+
+.switch-label {
+    padding: 1 1;
+    width: 1fr;
+}
+
+.switch-row Input {
+    width: 1fr;
+}
+
+RadioSet {
+    background: $xk-surface;
+    border: tall $xk-border;
+    width: auto;
+    max-width: 100%;
+}
+
+RadioSet:focus-within {
+    border: tall $xk-border-focus;
+}
+
+.small-dialog, .accounts-dialog {
+    width: 80;
+    max-width: 96%;
+    height: auto;
+    padding: 1 2;
+}
+
+.picker-dialog {
+    width: 100;
+    max-width: 96%;
+    height: 80%;
+    padding: 1 2;
+}
+
+#file-tree {
+    height: 1fr;
+    background: $xk-surface;
+}
+
+#gif-row {
+    height: 1fr;
+}
+
+#gif-list {
+    width: 1fr;
+    background: $xk-surface;
+}
+
+#gif-preview {
+    width: 34;
+    padding: 0 1;
+}
+
+#accounts-list {
+    height: auto;
+    max-height: 12;
+    background: $xk-surface;
+    margin: 1 0;
+}
+
+#viewer-box {
+    align: center middle;
+    height: 1fr;
+}
+
+#viewer-image {
+    width: auto;
+    height: auto;
+}
+
+#viewer-info {
+    color: $xk-muted;
+    height: auto;
+    padding: 0 1;
+}

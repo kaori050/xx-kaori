@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .config import Config
+from .vault import FileVault, TokenVault
 from .models import Profile
 from .net.rest import ApiError, CaptchaHandler, CaptchaRequiredError, NetworkError, RestClient
 
@@ -62,6 +63,19 @@ class Account:
     display: str
     token: str
     saved_at: str
+    discriminator: str = "0"
+    last_status: str = "online"
+
+    @property
+    def handle(self) -> str:
+        if self.discriminator and self.discriminator not in ("0", "0000"):
+            return f"{self.username}#{self.discriminator}"
+        return f"@{self.username}"
+
+    @property
+    def initials(self) -> str:
+        parts = [p for p in (self.display or self.username).replace("_", " ").split() if p]
+        return ("".join(p[0] for p in parts[:2]) or self.username[:2]).upper()
 
     @property
     def masked_token(self) -> str:
@@ -185,8 +199,9 @@ def default_session_path(environ: Mapping[str, str] | None = None) -> Path:
 class SessionStore:
     """Saved accounts. ``SessionStore(None)`` keeps them in memory only."""
 
-    def __init__(self, path: Path | None) -> None:
+    def __init__(self, path: Path | None, vault: TokenVault | None = None) -> None:
         self.path = path
+        self.vault: TokenVault = vault or FileVault()
         self.accounts: list[Account] = []
         self.active: str | None = None
         self.error: str | None = None
@@ -199,8 +214,20 @@ class SessionStore:
             return
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
-            self.accounts = [Account(**a) for a in data.get("accounts", []) if isinstance(a, dict)]
+            known = set(Account.__dataclass_fields__)
+            self.accounts = [Account(**{k: v for k, v in a.items() if k in known})
+                             for a in data.get("accounts", []) if isinstance(a, dict)]
             self.active = data.get("active")
+            for acc in self.accounts:
+                if not acc.token:  # token kept in the OS keyring
+                    try:
+                        acc.token = self.vault.get(acc.user_id) or ""
+                    except Exception as exc:
+                        self.error = f"cannot read the token of @{acc.username} from {self.vault.name}: {exc}"
+            missing = [a for a in self.accounts if not a.token]
+            if missing and not self.error:
+                self.error = f"no stored token for {', '.join('@' + a.username for a in missing)} — log in again"
+            self.accounts = [a for a in self.accounts if a.token]
         except (OSError, ValueError, TypeError) as exc:
             self.error = f"session file unreadable ({exc}) — please log in again"
             self.accounts, self.active = [], None
@@ -214,7 +241,14 @@ class SessionStore:
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         os.chmod(self.path.parent, 0o700)
-        payload = {"version": 1, "active": self.active, "accounts": [asdict(a) for a in self.accounts]}
+        rows = []
+        for a in self.accounts:
+            row = asdict(a)
+            if not self.vault.inline:
+                self.vault.set(a.user_id, a.token)
+                row["token"] = ""  # the OS keyring holds it
+            rows.append(row)
+        payload = {"version": 1, "active": self.active, "storage": self.vault.name, "accounts": rows}
         fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".session-", suffix=".json")
         try:
             os.fchmod(fd, 0o600)
@@ -239,6 +273,7 @@ class SessionStore:
             display=profile.user.display,
             token=token,
             saved_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            discriminator=profile.user.discriminator,
         )
         self.accounts = [a for a in self.accounts if a.user_id != acc.user_id] + [acc]
         self.active = acc.user_id
@@ -258,9 +293,17 @@ class SessionStore:
         self.accounts = [a for a in self.accounts if a.user_id != uid]
         if self.active == uid:
             self.active = None
+        if acc is not None and not self.vault.inline:
+            self.vault.delete(acc.user_id)
         self._save()
         return acc
 
+    def set_status(self, user_id: str, status: str) -> None:
+        for a in self.accounts:
+            if a.user_id == user_id and a.last_status != status:
+                a.last_status = status
+                self._save()
+
     def describe(self) -> list[dict[str, Any]]:
-        return [{"user": f"@{a.username}", "id": a.user_id, "token": a.masked_token,
+        return [{"user": a.handle, "id": a.user_id, "token": a.masked_token,
                  "active": a.user_id == self.active} for a in self.accounts]

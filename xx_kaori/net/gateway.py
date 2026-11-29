@@ -26,7 +26,7 @@ from ..privacy import GUARD, BlockedConnectionError
 log = logging.getLogger(__name__)
 
 # Opcodes
-DISPATCH, HEARTBEAT, IDENTIFY, PRESENCE_UPDATE, RESUME = 0, 1, 2, 3, 6
+DISPATCH, HEARTBEAT, IDENTIFY, PRESENCE_UPDATE, VOICE_STATE_UPDATE, RESUME = 0, 1, 2, 3, 4, 6
 RECONNECT, INVALID_SESSION, HELLO, HEARTBEAT_ACK = 7, 9, 10, 11
 LAZY_GUILD_REQUEST = 14  # user-account member sidebar subscription
 
@@ -211,6 +211,17 @@ class GatewayClient:
         if self._ws is None:
             return False  # applied on next identify
         await self._send(self._ws, PRESENCE_UPDATE, self._presence())
+        return True
+
+    async def voice_state(self, guild_id: str | None, channel_id: str | None,
+                          self_mute: bool, self_deaf: bool) -> bool:
+        """Join (channel_id) / leave (None) a voice channel, or update mute/deafen flags."""
+        if self._ws is None:
+            return False
+        await self._send(self._ws, VOICE_STATE_UPDATE, {
+            "guild_id": guild_id, "channel_id": channel_id,
+            "self_mute": self_mute, "self_deaf": self_deaf, "self_video": False,
+        })
         return True
 
     async def subscribe_members(self, guild_id: str, channel_id: str, upto: int = 99) -> bool:

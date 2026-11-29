@@ -57,7 +57,15 @@ def can_view(guild: Guild | None, user_id: str, channel: Channel) -> bool:
 
 
 def visible_channels(guild: Guild | None, user_id: str, channels: list[Channel]) -> list[Channel]:
-    """Hide channels you can't view; hide categories that end up empty."""
-    shown = [c for c in channels if c.is_category or can_view(guild, user_id, c)]
+    """Hide channels you can't view (threads follow their parent); hide empty categories."""
+    by_id = {c.id: c for c in channels}
+
+    def ok(c: Channel) -> bool:
+        if c.is_thread:
+            parent = by_id.get(c.parent_id or "")
+            return parent is not None and can_view(guild, user_id, parent)
+        return can_view(guild, user_id, c)
+
+    shown = [c for c in channels if c.is_category or ok(c)]
     used_parents = {c.parent_id for c in shown if not c.is_category}
     return [c for c in shown if not c.is_category or c.id in used_parents]

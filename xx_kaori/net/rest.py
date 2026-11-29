@@ -8,8 +8,11 @@ client's tracking/"science" calls, and it does not imitate the official client.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Awaitable, Callable
 from urllib.parse import quote, urlsplit
 
@@ -204,12 +207,34 @@ class RestClient:
         msgs.sort(key=lambda m: int(m.id) if m.id.isdigit() else 0)
         return msgs
 
-    async def send_message(self, channel_id: str, content: str, reply_to: str | None = None) -> Message:
+    async def send_message(self, channel_id: str, content: str, reply_to: str | None = None,
+                           files: list[Path] | None = None) -> Message:
         body: dict[str, Any] = {"content": content}
         if reply_to:
             body["message_reference"] = {"message_id": reply_to, "channel_id": channel_id,
                                          "fail_if_not_exists": False}
-        return Message.from_json(await self.request("POST", f"channels/{channel_id}/messages", json=body))
+        if not files:
+            return Message.from_json(await self.request("POST", f"channels/{channel_id}/messages", json=body))
+        from ..media import check_upload
+
+        parts = []
+        body["attachments"] = []
+        for i, path in enumerate(files):
+            ctype = check_upload(path)
+            parts.append((f"files[{i}]", (path.name, path.read_bytes(), ctype)))
+            body["attachments"].append({"id": i, "filename": path.name})
+        return Message.from_json(await self.request(
+            "POST", f"channels/{channel_id}/messages", data={"payload_json": json.dumps(body)}, files=parts))
+
+    async def search_gifs(self, query: str, limit: int = 20) -> list["GifResult"]:
+        params = {"q": query, "media_format": "gif", "provider": "tenor", "locale": "en-US", "limit": limit}
+        data = await self.request("GET", "gifs/search", params=params)
+        return [GifResult.from_json(g) for g in data or [] if isinstance(g, dict)][:limit]
+
+    async def trending_gifs(self, limit: int = 20) -> list["GifResult"]:
+        data = await self.request("GET", "gifs/trending-gifs",
+                                  params={"media_format": "gif", "provider": "tenor", "locale": "en-US"})
+        return [GifResult.from_json(g) for g in data or [] if isinstance(g, dict)][:limit]
 
     async def edit_message(self, channel_id: str, message_id: str, content: str) -> Message:
         return Message.from_json(await self.request(
@@ -229,6 +254,62 @@ class RestClient:
 
     async def ack(self, channel_id: str, message_id: str) -> None:
         await self.request("POST", f"channels/{channel_id}/messages/{message_id}/ack", json={"token": None})
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+
+@dataclass
+class GifResult:
+    title: str
+    url: str        # what gets sent (Discord embeds it)
+    preview: str    # image to preview in the picker
+
+    @classmethod
+    def from_json(cls, g: dict[str, Any]) -> "GifResult":
+        url = str(g.get("url") or g.get("src") or "")
+        preview = str(g.get("gif_src") or g.get("preview") or g.get("src") or "")
+        return cls(str(g.get("title") or g.get("id") or "gif")[:80], url, preview)
+
+
+class MediaClient:
+    """Downloads images/GIFs. Never sends the account token; only hosts allowed by
+    ``Config.media_host_allowed`` (Discord's CDN by default); size-capped; no redirects."""
+
+    def __init__(self, cfg: Config) -> None:
+        from ..media import MAX_BYTES
+
+        self.cfg = cfg
+        self.max_bytes = MAX_BYTES
+        self._client = httpx.AsyncClient(
+            headers={"User-Agent": USER_AGENT, "Accept": "image/*"},
+            timeout=cfg.request_timeout, trust_env=False, follow_redirects=False,
+        )
+
+    async def get(self, url: str) -> bytes:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+        if parts.scheme != "https" and host != self.cfg.api_host:
+            raise BlockedConnectionError(f"media URL must be https: {url[:60]}")
+        if not self.cfg.media_host_allowed(host):
+            raise BlockedConnectionError(f"media host {host!r} not allowed (enable [media] load / hosts)")
+        if GUARD.installed and not GUARD.is_host_allowed(host):
+            GUARD.allow([host])  # media hosts are allowlisted on demand, per the rules above
+        try:
+            async with self._client.stream("GET", url) as resp:
+                if resp.status_code != 200:
+                    raise ApiError(resp.status_code, f"image download failed ({resp.status_code})")
+                if not resp.headers.get("content-type", "image/").startswith(("image/", "application/octet")):
+                    raise ApiError(415, "not an image")
+                chunks, total = [], 0
+                async for chunk in resp.aiter_bytes():
+                    total += len(chunk)
+                    if total > self.max_bytes:
+                        raise ApiError(413, "image too large")
+                    chunks.append(chunk)
+                return b"".join(chunks)
+        except httpx.HTTPError as exc:
+            raise NetworkError(f"cannot download image: {exc.__class__.__name__}") from exc
 
     async def aclose(self) -> None:
         await self._client.aclose()

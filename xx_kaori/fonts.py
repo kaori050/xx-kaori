@@ -83,11 +83,14 @@ NERD_SYMBOLS = {  # Font Awesome range, present in every Nerd Font
     "online": "",
     "offline": "",        # nf-fa-circle_o
     "encrypted": "",      # nf-fa-lock
+    "thread": "\uf086",         # nf-fa-comments
+    "group_dm": "\uf0c0",       # nf-fa-users
 }
 
 ASCII_SYMBOLS = {
     "guild": "*", "dm": "@", "text_channel": "#", "voice_channel": "~", "category": "+",
     "unread": "*", "selected": ">", "online": "o", "offline": ".", "encrypted": "[x]",
+    "thread": "`-", "group_dm": "&", "voice_user": "-",
 }
 
 

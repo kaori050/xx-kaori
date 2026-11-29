@@ -14,6 +14,7 @@ Events delivered to the UI (``Event.kind`` → ``data``):
     presence          (user_id, status)
     members           (guild_id, channel_id, list[Member])
     read              channel_id            (read on another device)
+    voice_state       VoiceState
     guild_create      (Guild, list[Channel])
     guild_delete      guild_id
     channel_create    Channel   (also used for updates)
@@ -31,14 +32,16 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Protocol
 
 from ..config import Config
+from pathlib import Path
+
 from ..models import (
-    DM_GUILD_ID, Channel, Guild, Member, Message, Profile, Reaction, ReplyRef, User,
-    snowflake_int, sort_channels,
+    DM_GUILD_ID, Attachment, Channel, Guild, Media, Member, Message, Profile, Reaction, ReplyRef, User,
+    VoiceState, snowflake_int, sort_channels,
 )
 from ..permissions import visible_channels
 from ..privacy import GUARD
 from .gateway import GatewayClient
-from .rest import ApiError, CaptchaHandler, RestClient
+from .rest import ApiError, CaptchaHandler, GifResult, MediaClient, RestClient
 
 log = logging.getLogger(__name__)
 
@@ -64,7 +67,8 @@ class Backend(Protocol):
     async def guilds(self) -> list[Guild]: ...
     async def channels(self, guild_id: str) -> list[Channel]: ...
     async def messages(self, channel_id: str, limit: int, before: str | None = None) -> list[Message]: ...
-    async def send(self, channel_id: str, content: str, reply_to: str | None = None) -> Message: ...
+    async def send(self, channel_id: str, content: str, reply_to: str | None = None,
+                   files: list[Path] | None = None) -> Message: ...
     async def edit(self, channel_id: str, message_id: str, content: str) -> Message: ...
     async def delete(self, channel_id: str, message_id: str) -> None: ...
     async def typing(self, channel_id: str) -> None: ...
@@ -74,6 +78,12 @@ class Backend(Protocol):
     async def members(self, guild_id: str, channel_id: str) -> list[Member]: ...
     def is_unread(self, channel: Channel) -> bool: ...
     def presence(self, user_id: str) -> str: ...
+    async def fetch_media(self, url: str) -> bytes: ...
+    async def search_gifs(self, query: str) -> list[GifResult]: ...
+    def voice_states(self) -> list[VoiceState]: ...
+    async def voice_join(self, guild_id: str, channel_id: str, mute: bool, deaf: bool) -> None: ...
+    async def voice_leave(self, guild_id: str) -> None: ...
+    async def voice_flags(self, guild_id: str, channel_id: str, mute: bool, deaf: bool) -> None: ...
 
 
 class DiscordBackend:
@@ -86,6 +96,8 @@ class DiscordBackend:
         self.cfg = cfg
         self.token = token
         self.rest = RestClient(cfg, token, captcha_handler)
+        self.media = MediaClient(cfg)
+        self._voice: dict[str, VoiceState] = {}
         self.gateway: GatewayClient | None = None
         self.profile: Profile | None = None
         self._sink: EventSink | None = None
@@ -131,6 +143,7 @@ class DiscordBackend:
         if self.gateway is not None:
             await self.gateway.stop()
         await self.rest.aclose()
+        await self.media.aclose()
 
     async def _emit(self, kind: str, data: Any) -> None:
         if self._sink is not None:
@@ -167,8 +180,16 @@ class DiscordBackend:
             self._guilds[guild.id] = guild
             if guild.id not in self._guild_order:
                 self._guild_order.append(guild.id)
-            self._channels[guild.id] = [Channel.from_json(c, guild.id) for c in g.get("channels") or []
+            self._channels[guild.id] = [Channel.from_json(c, guild.id)
+                                        for c in (g.get("channels") or []) + (g.get("threads") or [])
                                         if isinstance(c, dict)]
+            for vs in g.get("voice_states") or []:
+                if isinstance(vs, dict):
+                    state = VoiceState.from_json(vs, guild.id)
+                    if not state.name and state.user_id in self._users:
+                        state.name = self._users[state.user_id].display
+                    if state.channel_id:
+                        self._voice[state.user_id] = state
             for p in g.get("presences") or []:
                 self._store_presence(p)
             for m in g.get("members") or []:
@@ -269,7 +290,26 @@ class DiscordBackend:
             if gid in self._guild_order:
                 self._guild_order.remove(gid)
             await self._emit("guild_delete", gid)
-        elif event in ("CHANNEL_CREATE", "CHANNEL_UPDATE", "CHANNEL_DELETE"):
+        elif event == "VOICE_STATE_UPDATE":
+            state = VoiceState.from_json(data)
+            if not state.name:
+                user = self._users.get(state.user_id)
+                state.name = user.display if user else state.user_id
+            if state.channel_id:
+                self._voice[state.user_id] = state
+            else:
+                self._voice.pop(state.user_id, None)
+            await self._emit("voice_state", state)
+        elif event == "VOICE_SERVER_UPDATE":
+            log.info("voice server assigned (audio transport not implemented — monitoring mode)")
+        elif event == "THREAD_LIST_SYNC":
+            gid = str(data.get("guild_id") or "")
+            for t in data.get("threads") or []:
+                if isinstance(t, dict):
+                    await self._on_dispatch("THREAD_CREATE", {**t, "guild_id": gid})
+        elif event in ("CHANNEL_CREATE", "CHANNEL_UPDATE", "CHANNEL_DELETE",
+                       "THREAD_CREATE", "THREAD_UPDATE", "THREAD_DELETE"):
+            event = event.replace("THREAD_", "CHANNEL_")
             chan = Channel.from_json(data)
             bucket = self._dms if chan.is_dm else self._channels.setdefault(chan.guild_id, [])
             bucket[:] = [c for c in bucket if c.id != chan.id]
@@ -345,8 +385,29 @@ class DiscordBackend:
     async def messages(self, channel_id: str, limit: int, before: str | None = None) -> list[Message]:
         return await self.rest.messages(channel_id, limit, before)
 
-    async def send(self, channel_id: str, content: str, reply_to: str | None = None) -> Message:
-        return await self.rest.send_message(channel_id, content, reply_to)
+    async def send(self, channel_id: str, content: str, reply_to: str | None = None,
+                   files: list[Path] | None = None) -> Message:
+        return await self.rest.send_message(channel_id, content, reply_to, files)
+
+    async def fetch_media(self, url: str) -> bytes:
+        return await self.media.get(url)
+
+    async def search_gifs(self, query: str) -> list[GifResult]:
+        return await (self.rest.search_gifs(query) if query.strip() else self.rest.trending_gifs())
+
+    def voice_states(self) -> list[VoiceState]:
+        return list(self._voice.values())
+
+    async def voice_join(self, guild_id: str, channel_id: str, mute: bool, deaf: bool) -> None:
+        if self.gateway is None or not await self.gateway.voice_state(guild_id, channel_id, mute, deaf):
+            raise ApiError(0, "not connected to the gateway")
+
+    async def voice_leave(self, guild_id: str) -> None:
+        if self.gateway is not None:
+            await self.gateway.voice_state(guild_id, None, False, False)
+
+    async def voice_flags(self, guild_id: str, channel_id: str, mute: bool, deaf: bool) -> None:
+        await self.voice_join(guild_id, channel_id, mute, deaf)
 
     async def edit(self, channel_id: str, message_id: str, content: str) -> Message:
         return await self.rest.edit_message(channel_id, message_id, content)
@@ -419,14 +480,17 @@ class DemoBackend:
         self._bot = User(id="2", username="echo", global_name="EchoBot", bot=True)
         self._alice = User(id="3", username="alice", global_name="Alice")
         self._bob = User(id="4", username="bob", global_name="Bob")
-        self._presence = {"1": "online", "2": "online", "3": "idle", "4": "dnd"}
+        self._carol = User(id="5", username="carol", global_name="Carol")
+        self._presence = {"1": "online", "2": "online", "3": "idle", "4": "dnd", "5": "online"}
         self._guilds = [Guild("100", "Kaori lab"), Guild("200", "Retro Terminals")]
         self._channels: dict[str, list[Channel]] = {
             "100": [
                 Channel("110", "general", 0, "100", 0),
+                Channel("113", "release-notes", 11, "100", 0, parent_id="110"),
                 Channel("111", "themes", 0, "100", 1),
                 Channel("119", "Voice", 4, "100", 2),
                 Channel("112", "lounge", 2, "100", 0, parent_id="119"),
+                Channel("114", "gaming", 2, "100", 1, parent_id="119"),
             ],
             "200": [
                 Channel("210", "vt100", 0, "200", 0),
@@ -435,8 +499,16 @@ class DemoBackend:
             DM_GUILD_ID: [
                 Channel("900", "", 1, DM_GUILD_ID, 0, recipients=[self._alice], last_message_id="999001"),
                 Channel("901", "", 1, DM_GUILD_ID, 0, recipients=[self._bob], last_message_id="999000"),
+                Channel("902", "terminal gang", 3, DM_GUILD_ID, 0, recipients=[self._alice, self._bob, self._carol],
+                        last_message_id="998000"),
             ],
         }
+        self._voice: dict[str, VoiceState] = {
+            "4": VoiceState("4", "112", "100", self_mute=True, name="Bob"),
+            "5": VoiceState("5", "112", "100", self_deaf=True, name="Carol"),
+            "3": VoiceState("3", "114", "100", streaming=True, name="Alice"),
+        }
+        self._uploads: dict[str, Path] = {}
         self._read: dict[str, str] = {}
         self._messages: dict[str, list[Message]] = {}
         now = datetime.now(timezone.utc)
@@ -456,10 +528,20 @@ class DemoBackend:
             "210": [(self._alice, "Green-on-black forever.")],
             "900": [(self._alice, "Hey! This is a direct message.")],
             "901": [(self._bob, "brb, compiling the kernel")],
+            "902": [(self._carol, "group DM: three terminals, one chat")],
+            "113": [(self._alice, "v0.4: voice monitoring, images & GIFs, settings screen")],
         }
         for cid, rows in seed.items():
             self._messages.setdefault(cid, []).extend(self._make(cid, a, t) for a, t in rows)
         self._messages["110"][-1].reactions = [Reaction("🔥", 2), Reaction("👀", 1)]
+        pic = self._make("110", self._bob, "screenshot of my rice")
+        pic.files = [Attachment("rice.png", "demo://image/1", "", "image/png", 4096, 96, 64)]
+        pic.attachments = [str(pic.files[0])]
+        pic.media = [pic.files[0].media()]
+        gif = self._make("110", self._carol, "[gif] https://tenor.com/view/demo")
+        gif.media = [Media("https://tenor.com/view/demo", "demo://gif/2", "demo.gif", "image/gif", 40, 30,
+                           animated=True)]
+        self._messages["110"] += [pic, gif]
 
     def _make(self, channel_id: str, author: User, content: str, mentions: list[str] | None = None,
               ts: datetime | None = None, reply_to: ReplyRef | None = None) -> Message:
@@ -502,12 +584,26 @@ class DemoBackend:
                 return m
         raise ApiError(404, "Unknown Message", 10008)
 
-    async def send(self, channel_id: str, content: str, reply_to: str | None = None) -> Message:
+    async def send(self, channel_id: str, content: str, reply_to: str | None = None,
+                   files: list[Path] | None = None) -> Message:
         ref = None
         if reply_to:
             orig = self._find(channel_id, reply_to)
             ref = ReplyRef(orig.id, orig.author.display, orig.content[:80])
         msg = self._make(channel_id, self.me, content, reply_to=ref)
+        from ..media import check_upload
+
+        for path in files or []:
+            ctype = check_upload(path)
+            url = f"file://{path.resolve()}"
+            self._uploads[url] = path.resolve()
+            att = Attachment(path.name, url, "", ctype, path.stat().st_size)
+            msg.files.append(att)
+            msg.attachments.append(str(att))
+            if att.is_image:
+                msg.media.append(att.media())
+        if content.startswith("https://") and "gif" in content:
+            msg.media.append(Media(content, "demo://gif/3", "gif", "image/gif", animated=True))
         self._messages.setdefault(channel_id, []).append(msg)
         self._read[channel_id] = msg.id
         loop = asyncio.get_running_loop()
@@ -570,6 +666,38 @@ class DemoBackend:
 
     def presence(self, user_id: str) -> str:
         return self._presence.get(user_id, "offline")
+
+    async def fetch_media(self, url: str) -> bytes:
+        from ..media import demo_image
+
+        if url.startswith("demo://image/"):
+            return demo_image(int(url.rsplit("/", 1)[1]))
+        if url.startswith("demo://gif/"):
+            return demo_image(int(url.rsplit("/", 1)[1]), (48, 32), frames=6)
+        if url in self._uploads:  # only files you attached yourself
+            return self._uploads[url].read_bytes()
+        raise ApiError(0, "demo mode has no network")
+
+    async def search_gifs(self, query: str) -> list[GifResult]:
+        names = ["cat typing", "terminal hacker", "ship it", "this is fine", "party parrot", "keyboard smash"]
+        q = query.lower().strip()
+        return [GifResult(n, f"https://tenor.com/view/{n.replace(' ', '-')}-gif-{i}", f"demo://gif/{i}")
+                for i, n in enumerate(names) if not q or q in n]
+
+    def voice_states(self) -> list[VoiceState]:
+        return list(self._voice.values())
+
+    async def voice_join(self, guild_id: str, channel_id: str, mute: bool, deaf: bool) -> None:
+        state = VoiceState(self.me.id, channel_id, guild_id, self_mute=mute, self_deaf=deaf, name=self.me.display)
+        self._voice[self.me.id] = state
+        await self._emit("voice_state", state)
+
+    async def voice_leave(self, guild_id: str) -> None:
+        self._voice.pop(self.me.id, None)
+        await self._emit("voice_state", VoiceState(self.me.id, None, guild_id, name=self.me.display))
+
+    async def voice_flags(self, guild_id: str, channel_id: str, mute: bool, deaf: bool) -> None:
+        await self.voice_join(guild_id, channel_id, mute, deaf)
 
     async def _echo(self, channel_id: str, content: str) -> None:
         reply = self._make(channel_id, self._bot, f"echo: {content}")

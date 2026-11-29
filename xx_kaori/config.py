@@ -41,6 +41,10 @@ DEFAULT_API_BASE_URL = "https://discord.com/api/v10"
 DEFAULT_GATEWAY_URL = "auto"
 GATEWAY_QUERY = "v=10&encoding=json"
 CONSOLE_MODES = ("auto", "on", "off")
+DENSITIES = ("normal", "compact")
+IMAGE_MODES = ("auto", "ascii", "hide")
+DEFAULT_ENCRYPTIONS = ("off", "rot13", "xor", "base64")
+DEFAULT_MEDIA_HOSTS = ("cdn.discordapp.com", "media.discordapp.net", "*.discordapp.net")
 VALID_BORDERS = (
     "ascii", "blank", "dashed", "double", "heavy", "hidden", "hkey", "inner",
     "outer", "panel", "round", "solid", "tall", "thick", "vkey", "wide",
@@ -66,6 +70,9 @@ class Symbols:
     online: str = "●"
     offline: str = "○"
     encrypted: str = "🔒"
+    thread: str = "└"
+    group_dm: str = "◎"
+    voice_user: str = "·"
 
 
 @dataclass
@@ -82,6 +89,22 @@ class Config:
     captcha_helper: bool = True
     captcha_helper_port: int = 0
     captcha_timeout: float = 300.0
+    # Appearance / chat
+    density: str = "normal"            # normal | compact
+    images: str = "auto"               # auto | ascii | hide
+    gif_autoplay: bool = True
+    load_media: bool = True            # allow Discord's media CDN hosts (below) for images
+    media_hosts: list[str] = field(default_factory=lambda: list(DEFAULT_MEDIA_HOSTS))
+    default_encryption: str = "off"    # off | rot13 | xor | base64
+    default_xor_key: str = ""
+    gif_dir: str = ""                  # local GIF collection ("" = ~/.local/share/xx-kaori/gifs)
+    # Voice
+    voice_input: str = "default"
+    voice_output: str = "default"
+    voice_volume: int = 100
+    voice_activation: str = "voice"    # voice | ptt
+    # Where tokens live: auto (OS keyring if available) | keyring | file (0600)
+    token_store: str = "auto"
     theme: str = "black"
     border: str = "round"
     message_limit: int = 50
@@ -130,6 +153,22 @@ class Config:
         """The only hosts the process is allowed to contact (API + its gateway)."""
         return frozenset(h for h in (self.api_host, self.gateway_host) if h)
 
+    @property
+    def media_enabled(self) -> bool:
+        return self.load_media and self.images != "hide"
+
+    def media_host_allowed(self, host: str) -> bool:
+        host = host.lower()
+        if host == self.api_host:
+            return True
+        if not self.media_enabled:
+            return False
+        for pattern in self.media_hosts:
+            pattern = pattern.lower()
+            if host == pattern or (pattern.startswith("*.") and host.endswith(pattern[1:])):
+                return True
+        return False
+
     def validate(self) -> None:
         if self.telemetry_enabled:
             raise ConfigError(
@@ -145,6 +184,16 @@ class Config:
                 raise ConfigError(
                     f"{name}={url!r} is invalid; expected scheme {'/'.join(schemes)} and a host"
                 )
+        for name, value, allowed in (("density", self.density, DENSITIES), ("images", self.images, IMAGE_MODES),
+                                     ("default_encryption", self.default_encryption, DEFAULT_ENCRYPTIONS),
+                                     ("voice_activation", self.voice_activation, ("voice", "ptt")),
+                                     ("token_store", self.token_store, ("auto", "keyring", "file"))):
+            if value not in allowed:
+                raise ConfigError(f"{name}={value!r}; expected one of {allowed}")
+        if not 0 <= self.voice_volume <= 200:
+            raise ConfigError("voice volume must be 0..200")
+        if self.default_encryption == "xor" and not self.default_xor_key:
+            raise ConfigError("default_encryption = \"xor\" needs default_xor_key")
         if self.console_mode not in CONSOLE_MODES:
             raise ConfigError(f"console_mode={self.console_mode!r}; expected one of {CONSOLE_MODES}")
         if self.border not in VALID_BORDERS:
@@ -239,6 +288,33 @@ def _apply_toml(cfg: Config, data: Mapping[str, Any]) -> None:
     if not isinstance(macros, Mapping):
         raise ConfigError("[macros] must be a table of name = \"text\"")
     cfg.macros.update({str(k).lower(): str(v) for k, v in macros.items()})
+    ui_extra = data.get("ui", {})
+    for key, attr, conv in (("density", "density", str), ("images", "images", str)):
+        if key in ui_extra:
+            setattr(cfg, attr, conv(ui_extra[key]))
+    chat = data.get("chat", {})
+    if "gif_autoplay" in chat:
+        cfg.gif_autoplay = parse_bool(chat["gif_autoplay"], "gif_autoplay")
+    if "default_encryption" in chat:
+        cfg.default_encryption = str(chat["default_encryption"])
+    if "default_xor_key" in chat:
+        cfg.default_xor_key = str(chat["default_xor_key"])
+    media = data.get("media", {})
+    if "load" in media:
+        cfg.load_media = parse_bool(media["load"], "load")
+    if "hosts" in media:
+        cfg.media_hosts = [str(h) for h in media["hosts"]]
+    if "gif_dir" in media:
+        cfg.gif_dir = str(media["gif_dir"])
+    voice = data.get("voice", {})
+    if "input" in voice:
+        cfg.voice_input = str(voice["input"])
+    if "output" in voice:
+        cfg.voice_output = str(voice["output"])
+    if "volume" in voice:
+        cfg.voice_volume = int(voice["volume"])
+    if "activation" in voice:
+        cfg.voice_activation = str(voice["activation"])
     cap = data.get("captcha", {})
     if not isinstance(cap, Mapping):
         raise ConfigError("[captcha] must be a table")
@@ -268,6 +344,8 @@ def _apply_toml(cfg: Config, data: Mapping[str, Any]) -> None:
         cfg.data_file = str(storage["path"])
     if "session" in storage:
         cfg.session_file = str(storage["session"])
+    if "tokens" in storage:
+        cfg.token_store = str(storage["tokens"])
 
     for theme_name, palette in data.get("themes", {}).items():
         if not isinstance(palette, Mapping):
@@ -299,6 +377,12 @@ def _apply_env(cfg: Config, env: Mapping[str, str]) -> None:
         cfg.auto_open_captcha_browser = parse_bool(env["AUTO_OPEN_CAPTCHA_BROWSER"], "AUTO_OPEN_CAPTCHA_BROWSER")
     if "XX_KAORI_CAPTCHA_HELPER" in env:
         cfg.captcha_helper = parse_bool(env["XX_KAORI_CAPTCHA_HELPER"], "XX_KAORI_CAPTCHA_HELPER")
+    if env.get("XX_KAORI_IMAGES"):
+        cfg.images = env["XX_KAORI_IMAGES"]
+    if "XX_KAORI_LOAD_MEDIA" in env:
+        cfg.load_media = parse_bool(env["XX_KAORI_LOAD_MEDIA"], "XX_KAORI_LOAD_MEDIA")
+    if env.get("XX_KAORI_TOKEN_STORE"):
+        cfg.token_store = env["XX_KAORI_TOKEN_STORE"]
     if env.get("XX_KAORI_CAPTCHA_PORT"):
         cfg.captcha_helper_port = int(env["XX_KAORI_CAPTCHA_PORT"])
     if env.get("XX_KAORI_THEME"):

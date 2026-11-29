@@ -36,6 +36,8 @@ class MessageRenderer:
     typo: FontStyle = field(default_factory=lambda: FONT_STYLES["default"])
     width: int = 60
     badges: list = field(default_factory=list)  # list[Badge], my badges for chat lines
+    compact: bool = False
+    images: str = "auto"  # auto | ascii | hide
 
     # ------------------------------------------------------------- pieces
     def _decode(self, content: str) -> Decoded | None:
@@ -110,7 +112,7 @@ class MessageRenderer:
             line.append("      ↳ ", style=p.muted)
             line.append(msg.reply_to.author, style=f"bold {p.muted}")
             line.append(f" {msg.reply_to.snippet}\n", style=f"italic {p.muted}")
-        line.append(msg.timestamp.astimezone().strftime("%H:%M "),
+        line.append(msg.timestamp.astimezone().strftime("%H:%M " if not self.compact else "%H:%M"),
                     style=f"bold {p.accent}" if self.typo.timestamp_bold else p.muted)
         prefix = perks.my_prefix if mine else perks.prefix
         if prefix:
@@ -131,8 +133,18 @@ class MessageRenderer:
             line.append_text(self._body(msg.content, body_style))
         else:
             line.append_text(self._encrypted(decoded, body_style))
-        for name in msg.attachments:
-            line.append(f"  [file: {name}]", style=p.accent)
+        media_urls = {m.url for m in msg.media}
+        for f in msg.files:
+            if f.url in media_urls and self.images != "hide":
+                continue  # shown as a preview below the text
+            line.append(f"  [file: {f.filename} {f.url}]", style=p.accent)
+        if not msg.files:
+            for name in msg.attachments:
+                line.append(f"  [file: {name}]", style=p.accent)
+        for m in msg.media:
+            kind = "GIF" if m.is_gif else "image"
+            if self.images == "hide":
+                line.append(f"  [{kind} hidden: {m.filename or m.url} — O opens]", style=p.muted)
         if msg.reactions:
             line.append("  ")
             for r in msg.reactions:

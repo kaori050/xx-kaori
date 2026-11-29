@@ -34,8 +34,8 @@ async def test_demo_ui_flow(tmp_path):
 
             # switch channel via list
             await pilot.press("ctrl+l")
-            chans = list(app.query(ChannelItem))
-            await app.select_channel(chans[1].channel)
+            chans = [c for c in app.query(ChannelItem) if c.channel.name == "themes"]
+            await app.select_channel(chans[0].channel)
             assert app.active_channel.name == "themes"
             app.save_screenshot("demo.svg", path=str(tmp_path))
         assert GUARD.blocked == []
@@ -198,7 +198,8 @@ async def test_nitro_and_productivity_features(tmp_path):
             await pilot.pause(0.05)
             labels = [o[0] for o in app.screen.items]
             assert labels[0] == "↩ Reply" and not any("Edit" in l for l in labels)
-            await pilot.press("down", "enter")  # "React 🔥 on Discord"
+            idx = next(i for i, l in enumerate(labels) if l == "React 🔥 on Discord")
+            await pilot.press(*(["down"] * idx), "enter")
             await pilot.pause(0.2)
             newest = app.messages["111"][-1]
             assert any(r.emoji == "🔥" and r.me and r.count == 1 for r in newest.reactions)

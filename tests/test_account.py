@@ -168,7 +168,7 @@ async def test_demo_account_ui_reply_edit_delete_members_typing_history():
             assert app.backend.presence("1") == "dnd"
             # DMs
             await app.select_guild("@me")
-            assert app.active_channel.id == "901"  # most recent DM first (Bob)
+            assert app.active_channel.id == "902"  # most recent DM first (the group DM)
             await app.jump_to("900")
             assert "direct message" in " ".join(l.text for l in app.main.query_one(MessageLog).lines).lower()
             # F12 account picker exists in demo (status only)

@@ -40,6 +40,7 @@ class NetworkGuard:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._allowed_hosts: set[str] = set()
+        self._allowed_suffixes: set[str] = set()
         self._allowed_ips: set[str] = set()
         self._installed = False
         self._orig_getaddrinfo = socket.getaddrinfo
@@ -49,10 +50,14 @@ class NetworkGuard:
 
     # ----------------------------------------------------------------- policy
     def allow(self, hosts: Iterable[str]) -> None:
+        """Hosts or ``*.suffix`` patterns (e.g. ``*.discordapp.net``)."""
         with self._lock:
             for host in hosts:
                 host = host.lower().strip("[]")
                 if not host:
+                    continue
+                if host.startswith("*."):
+                    self._allowed_suffixes.add(host[1:])  # ".discordapp.net"
                     continue
                 self._allowed_hosts.add(host)
                 if _is_ip(host):
@@ -61,6 +66,7 @@ class NetworkGuard:
     def reset(self) -> None:
         with self._lock:
             self._allowed_hosts.clear()
+            self._allowed_suffixes.clear()
             self._allowed_ips.clear()
             self.blocked.clear()
 
@@ -71,7 +77,8 @@ class NetworkGuard:
     def is_host_allowed(self, host: str | None) -> bool:
         if not host:
             return False
-        return host.lower().strip("[]") in self._allowed_hosts
+        host = host.lower().strip("[]")
+        return host in self._allowed_hosts or any(host.endswith(s) for s in self._allowed_suffixes)
 
     def _block(self, what: str) -> BlockedConnectionError:
         self.blocked.append(what)

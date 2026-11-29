@@ -35,10 +35,26 @@ from ..search import parse_query, search_channels, search_messages, snippet
 from ..store import Store
 from ..themes import THEME_ORDER, THEME_PREFIX, Palette, build_palettes, css_variables, next_theme, to_textual_theme
 from .render import MessageRenderer
+from pathlib import Path as _Path
+
+from rich.console import RenderableType
+
+from .. import media as media_mod
+from ..funcrypt import Spec
+from ..media import MediaCache, MediaError
+from ..models import IMAGE_EXTS, Media, VoiceState
+from ..voice import VoiceRoster, VoiceSession, detect_audio, state_icons
+from .accounts_screen import AccountsScreen
 from .captcha_screen import CaptchaScreen
+from .media_viewer import MediaViewer
+from .pickers import FilePickerScreen, GifPickerScreen, PromptScreen
+from .settings_screen import SettingsScreen
 from .login import LoginScreen
 from .screens import HelpScreen, PickerScreen
-from .widgets import ChannelItem, ComposerInput, GuildItem, MemberList, MessageLog, StatusBar, TopBar, TypingBar
+from .widgets import (
+    ChannelItem, ChannelList, ComposerInput, GuildItem, HintBar, MemberList, MessageLog, StatusBar, TopBar,
+    TypingBar, VoicePanel,
+)
 
 log = logging.getLogger(__name__)
 
@@ -71,9 +87,23 @@ class KaoriApp(App[None]):
         Binding("ctrl+t", "cycle_theme", "Theme", show=False, priority=True),
         Binding("f3", "macros", "Macros", show=False, priority=True),
         Binding("f4", "stickers", "Stickers", show=False, priority=True),
-        Binding("f5", "set_theme('black')", "Black", show=False, priority=True),
-        Binding("f6", "set_theme('blue')", "Blue", show=False, priority=True),
-        Binding("f7", "set_theme('green')", "Green", show=False, priority=True),
+        Binding("f5", "attach", "Attach file", show=False, priority=True),
+        Binding("f6", "gif", "GIF", show=False, priority=True),
+        Binding("f7", "settings", "Settings", show=False, priority=True),
+        # plain letters: only when you're not typing in an input field
+        Binding("s", "settings", "Settings", show=False),
+        Binding("a", "accounts", "Accounts", show=False),
+        Binding("v", "voice", "Voice", show=False),
+        Binding("f", "find_prompt", "Find", show=False),
+        Binding("question_mark", "help", "Help", show=False),
+        Binding("g", "gif", "GIF", show=False),
+        Binding("u", "attach", "Attach", show=False),
+        Binding("i", "focus('composer')", "Write", show=False),
+        Binding("slash", "command_prompt", "Command", show=False),
+        Binding("m", "voice_mute", "Mic", show=False),
+        Binding("d", "voice_deaf", "Sound", show=False),
+        Binding("p", "voice_ptt", "PTT", show=False),
+        Binding("l", "voice_leave", "Leave voice", show=False),
         Binding("f8", "toggle_anim", "Animation", show=False, priority=True),
         Binding("f9", "toggle_bell", "Bell", show=False, priority=True),
         Binding("f10", "cycle_font", "Font", show=False, priority=True),
@@ -97,6 +127,7 @@ class KaoriApp(App[None]):
         store: Store | None = None,
         sessions: SessionStore | None = None,
         backend_factory=None,
+        media_dir: _Path | None = None,
     ) -> None:
         """``backend`` given -> use it (demo/tests). Otherwise log in to an account:
         DISCORD_TOKEN / [api].token, else the saved session, else the login screen."""
@@ -106,6 +137,11 @@ class KaoriApp(App[None]):
         self._captcha_lock = asyncio.Lock()
         self._input_lock = asyncio.Lock()
         self.captcha_pending: CaptchaChallenge | None = None
+        self.media_cache = MediaCache(self._fetch_media, media_dir)
+        self._media_requested: set[str] = set()
+        self.roster = VoiceRoster()
+        self.voice: VoiceSession | None = None
+        self._audio = None
         self.sessions = sessions if sessions is not None else SessionStore(None)
         self.offline = bool(getattr(backend, "offline", False))
         self.token: str | None = None
@@ -122,8 +158,8 @@ class KaoriApp(App[None]):
         self.emotes = EmoteBook.from_config(cfg.emotes)
         self.notifier = Notifier.from_config(cfg.notify)
         self._apply_stored_preferences()
-        self.console = console_mode_active(cfg)
-        if self.console:  # plain Linux VT / no-GUI console: ASCII-safe, calm rendering
+        self.console_mode = console_mode_active(cfg)
+        if self.console_mode:  # plain Linux VT / no-GUI console: ASCII-safe, calm rendering
             if cfg.font_style in ("default", "nerd-icons"):
                 cfg.font_style = "retro-ascii"
             self.emotes.style = "ascii"
@@ -177,7 +213,12 @@ class KaoriApp(App[None]):
             lock_symbol=self.symbols.encrypted,
             badges=self.perks.badges,
             typo=self.typo,
+            compact=cfg.density == "compact",
+            images="ascii" if (self.console_mode and cfg.images == "auto") else cfg.images,
         )
+        if cfg.default_encryption != "off":
+            key = cfg.default_xor_key if cfg.default_encryption == "xor" else None
+            self.cipher.arm(Spec(cfg.default_encryption, key, ""), None)
 
     def _apply_stored_preferences(self) -> None:
         stored_badges = self.store.get_perk("badges")
@@ -322,15 +363,17 @@ class KaoriApp(App[None]):
                 yield ListView(id="guild-list")
             with Vertical(id="channels", classes="pane") as channels:
                 channels.border_title = "Channels"
-                yield ListView(id="channel-list")
+                yield ChannelList(id="channel-list")
             with Vertical(id="chat", classes="pane") as chat:
                 chat.border_title = "Messages"
-                yield MessageLog(self.renderer, id="messages")
+                yield MessageLog(self.renderer, self.media_view, id="messages")
                 yield TypingBar(id="typing")
                 yield ComposerInput(placeholder="Message… (F1 / /help for commands)", id="composer")
             with Vertical(id="members", classes="pane") as members:
                 members.border_title = "Members"
                 yield MemberList(id="member-list")
+        yield VoicePanel(id="voice-panel")
+        yield HintBar(id="hints")
         yield StatusBar(id="statusbar")
 
     def on_mount(self) -> None:
@@ -339,6 +382,8 @@ class KaoriApp(App[None]):
         self.set_interval(self.perks.animation_interval, self._tick)
         self.set_interval(1.0, self._expire_typing)
         self._apply_layout()
+        self.main.query_one(VoicePanel).display = False
+        self.watch(self.main, "focused", lambda *_: self._refresh_hints(), init=False)
         self.main.query_one("#composer", Input).focus()
         if self.store.load_error:
             self.log_view.system(self.store.load_error, error=True)
@@ -350,6 +395,531 @@ class KaoriApp(App[None]):
             self.connect(token)
         else:
             self.show_login()
+
+    # ------------------------------------------------------------- on-screen key hints
+    def _refresh_hints(self) -> None:
+        if not self.ui_ready:
+            return
+        focused = self.main.focused
+        fid = getattr(focused, "id", None)
+        if fid == "composer":
+            hints = [("Enter", "Send"), ("Esc", "Messages"), ("F5", "Attach"), ("F6", "GIF"), ("↑", "History"),
+                     ("Tab", "Panels")]
+        elif fid == "messages":
+            hints = [("↑↓", "Select"), ("Enter", "Actions"), ("R", "Reply"), ("E", "Edit"), ("O", "Open media"),
+                     ("I", "Write"), ("S", "Settings"), ("A", "Accounts"), ("F", "Find"), ("?", "Help")]
+        elif fid == "channel-list":
+            hints = [("↑↓", "Move"), ("Enter", "Open / join voice"), ("R", "Mark read"), ("Tab", "Panels"),
+                     ("S", "Settings"), ("A", "Accounts"), ("V", "Voice"), ("?", "Help")]
+        else:
+            hints = [("Tab", "Panels"), ("Enter", "Open"), ("S", "Settings"), ("A", "Accounts"), ("V", "Voice"),
+                     ("F", "Find"), ("?", "Help")]
+        if self.voice is not None and fid != "composer":
+            hints += [("M", "Mic"), ("D", "Sound"), ("L", "Leave")]
+        self.main.query_one(HintBar).show_hints(hints, self.palette)
+
+    def on_descendant_focus(self, event) -> None:
+        self._refresh_hints()
+
+    def action_command_prompt(self) -> None:
+        composer = self.main.query_one("#composer", Input)
+        composer.value = "/"
+        composer.cursor_position = 1
+        composer.focus()
+
+    # ------------------------------------------------------------- images & GIFs
+    async def _fetch_media(self, url: str) -> bytes:
+        if url.startswith("file://"):
+            path = _Path(url[7:])
+            if path.suffix.lower() in IMAGE_EXTS and path.is_file():
+                return await asyncio.to_thread(path.read_bytes)
+            raise MediaError("not a local image")
+        if self.backend is None:
+            raise MediaError("not connected")
+        return await self.backend.fetch_media(url)
+
+    def _preview_size(self) -> tuple[int, int]:
+        cols = max(16, min(48, self.renderer.width - 6))
+        return cols, (5 if self.renderer.compact else 8)
+
+    def media_view(self, m: Media) -> RenderableType:
+        """Renderable for an inline preview; starts a background download when needed."""
+        p = self.palette
+        kind = "GIF" if m.is_gif else "image"
+        if self.renderer.images == "hide":
+            return Text(f"[{kind} hidden — O opens it]", style=p.muted)
+        decoded = self.media_cache.cached(m.fetch_url)
+        if decoded is not None:
+            cols, rows = self._preview_size()
+            body = media_mod.preview(decoded, self.renderer.images, cols, rows)
+            caption = Text(f"{kind} {m.filename}  " + ("▶ O plays it" if decoded.animated else "O opens it"),
+                           style=p.muted)
+            from rich.console import Group
+
+            return Group(body, caption)
+        err = self.media_cache.error(m.fetch_url)
+        if err:
+            return Text(f"[{kind} unavailable: {err[:60]} — O opens the link]", style=p.muted)
+        self._load_media(m.fetch_url)
+        return Text(f"⏳ loading {kind}…", style=p.muted)
+
+    def _load_media(self, url: str, box=None, ) -> None:
+        if url in self._media_requested and box is None:
+            return
+        self._media_requested.add(url)
+
+        async def job() -> None:
+            try:
+                await self.media_cache.get(url)
+            except Exception as exc:
+                log.info("media %s failed: %s", url[:60], exc)
+            if self.ui_ready:
+                self.log_view.refresh_media(url)
+                if box is not None and box.is_attached:
+                    box.update(self.preview_hook(url, None))
+
+        self.run_worker(job(), group="media", exit_on_error=False)
+
+    def preview_hook(self, url: str, box) -> RenderableType:
+        """Preview for pickers (GIF search results, local GIFs)."""
+        decoded = self.media_cache.cached(url)
+        if decoded is not None:
+            return media_mod.preview(decoded, self.renderer.images, 30, 8)
+        err = self.media_cache.error(url)
+        if err:
+            return Text(f"(no preview: {err[:40]})")
+        if box is not None:
+            self._load_media(url, box)
+        return Text("⏳ loading preview…")
+
+    async def open_media(self, msg: Message, index: int = 0) -> None:
+        if not msg.media:
+            self.notify("this message has no image or GIF")
+            return
+        m = msg.media[min(index, len(msg.media) - 1)]
+        try:
+            decoded = await self.media_cache.get(m.fetch_url)
+        except Exception as exc:
+            self.notify(f"can't show it here ({exc}) — opening the link instead", severity="warning")
+            from ..captcha import open_in_browser
+
+            if not open_in_browser(m.url):
+                self.copy_to_clipboard(m.url)
+                self.notify(f"link copied: {m.url[:80]}")
+            return
+        local = self.media_cache.path_for(m.fetch_url)
+        if m.fetch_url.startswith("file://"):
+            local = _Path(m.fetch_url[7:])
+        mode = "ascii" if self.console_mode or self.renderer.images == "ascii" else "auto"
+        self.push_screen(MediaViewer(m, decoded, mode, self.cfg.gif_autoplay, local))
+
+    def on_message_log_action(self, event: MessageLog.Action) -> None:
+        msg, action = event.message, event.action
+        if action == "reply":
+            self.start_reply(msg)
+        elif action == "edit":
+            self.start_edit(msg)
+        elif action == "delete":
+            self.confirm_delete(msg)
+        elif action == "open":
+            self.run_worker(self.open_media(msg), exit_on_error=False)
+        elif action == "copy":
+            self._message_action(msg, ("copy", None))
+        elif action == "bookmark":
+            self._message_action(msg, ("save", None))
+
+    @on(ListView.Selected, "#messages")
+    def _message_selected(self, event: ListView.Selected) -> None:
+        entry = getattr(event.item, "entry", None)
+        if entry is not None and entry.msg is not None:
+            self._message_chosen(entry.msg)
+
+    async def gif_search(self, query: str):
+        if self.backend is None:
+            return []
+        return await self.backend.search_gifs(query)
+
+    def _gif_dir(self) -> _Path:
+        if self.cfg.gif_dir:
+            return _Path(self.cfg.gif_dir).expanduser()
+        import os as _os
+
+        base = _os.environ.get("XDG_DATA_HOME") or str(_Path.home() / ".local" / "share")
+        return _Path(base) / "xx-kaori" / "gifs"
+
+    def action_attach(self) -> None:
+        if self.active_channel is None:
+            self.notify("open a channel first", severity="warning")
+            return
+        self.push_screen(FilePickerScreen(_Path.cwd()),
+                         lambda path: self.run_worker(self.send_files([path]), exit_on_error=False) if path else None)
+
+    def action_gif(self) -> None:
+        if self.active_channel is None:
+            self.notify("open a channel first", severity="warning")
+            return
+
+        def chosen(choice) -> None:
+            if not choice:
+                return
+            kind, value = choice
+            if kind == "url":
+                self.run_worker(self.send_text(value, raw=True), exit_on_error=False)
+            else:
+                self.run_worker(self.send_files([value]), exit_on_error=False)
+
+        self.push_screen(GifPickerScreen(self._gif_dir()), chosen)
+
+    @staticmethod
+    def _dropped_file(text: str) -> _Path | None:
+        """A pasted / drag-and-dropped image path (terminals paste the path as text)."""
+        raw = text.strip().strip("'\"").replace("\\ ", " ")
+        if not raw.startswith(("/", "~", "./")) or "\n" in raw:
+            return None
+        path = _Path(raw).expanduser()
+        return path if path.suffix.lower() in IMAGE_EXTS and path.is_file() else None
+
+    async def send_files(self, paths: list[_Path], caption: str = "") -> None:
+        if self.active_channel is None or self.backend is None:
+            self.notify("open a channel first", severity="warning")
+            return
+        try:
+            for p in paths:
+                media_mod.check_upload(p)
+        except MediaError as exc:
+            self.log_view.system(f"not sent: {exc}", error=True)
+            return
+        composer = self.main.query_one("#composer", Input)
+        if not caption and composer.value and not composer.value.startswith("/"):
+            caption, composer.value = composer.value, ""
+        reply_id = self.reply_to.id if self.reply_to is not None else None
+        self.notify(f"uploading {', '.join(p.name for p in paths)}…")
+        try:
+            msg = await self.backend.send(self.active_channel.id, caption, reply_id, files=paths)
+        except Exception as exc:
+            self.log_view.system(f"upload failed: {exc}", error=True)
+            return
+        if reply_id:
+            self.reply_to = None
+            self._refresh_compose_mode()
+        self._add_message(msg)
+
+    # ------------------------------------------------------------- voice
+    @property
+    def audio(self):
+        if self._audio is None:
+            self._audio = detect_audio()
+        return self._audio
+
+    def _voice_names(self, channel_id: str) -> list[str]:
+        ascii_only = self.console_mode or self.typo.name == "retro-ascii"
+        out = []
+        for s in self.roster.in_channel(channel_id):
+            name = s.name or (self.users[s.user_id].display if s.user_id in self.users else s.user_id)
+            icons = state_icons(s, ascii_only)
+            out.append(f"{name} {icons}".rstrip())
+        return out
+
+    def _refresh_voice(self) -> None:
+        if not self.ui_ready:
+            return
+        for item in self.main.query(ChannelItem):
+            if item.channel.is_voice:
+                item.set_voice(self._voice_names(item.channel.id))
+        members = self._voice_names(self.voice.channel_id) if self.voice else []
+        self.main.query_one(VoicePanel).show_session(self.voice, members, self.palette)
+        self._refresh_hints()
+
+    async def join_voice(self, channel: Channel) -> None:
+        if self.backend is None:
+            return
+        if self.voice is not None and self.voice.channel_id == channel.id:
+            self.notify(f"already in {channel.label}")
+            return
+        session = VoiceSession(channel.guild_id, channel.id, channel.label,
+                               activation=self.cfg.voice_activation, detail=self.audio.reason())
+        try:
+            await self.backend.voice_join(channel.guild_id, channel.id, session.self_mute, session.self_deaf)
+        except Exception as exc:
+            self.notify(f"can't join voice: {exc}", severity="error")
+            return
+        session.status = "monitoring"
+        self.voice = session
+        if self.me is not None:
+            self.roster.update(VoiceState(self.me.id, channel.id, channel.guild_id, session.self_mute,
+                                          session.self_deaf, name=self.me.display))
+        self._refresh_voice()
+        self.notify(f"joined {channel.label} in monitoring mode — {self.audio.reason()}", timeout=6)
+
+    def action_voice(self) -> None:
+        if self.voice is not None:
+            items = [("🎙 Toggle microphone [M]", "mute"), ("🔇 Toggle sound [D]", "deaf"),
+                     ("⇄ Voice activity / push-to-talk [P]", "ptt"), ("⎋ Leave voice [L]", "leave")]
+            self.push_screen(PickerScreen(f"Voice: {self.voice.channel_name} — {self.voice.detail}", items,
+                                          filterable=False),
+                             lambda c: getattr(self, f"action_voice_{c}")() if c else None)
+            return
+        voice_channels = [c for c in self.channel_index.values() if c.is_voice]
+        if not voice_channels:
+            self.notify("no voice channels here")
+            return
+        items = [(f"♪ {c.label}" + (f"  ({len(self.roster.in_channel(c.id))})" if self.roster.in_channel(c.id) else ""),
+                  c.id) for c in voice_channels]
+        self.push_screen(PickerScreen("Join a voice channel", items),
+                         lambda cid: self.run_worker(self.join_voice(self.channel_index[cid]), exit_on_error=False)
+                         if cid else None)
+
+    async def _push_voice_flags(self) -> None:
+        if self.voice is None or self.backend is None:
+            return
+        try:
+            await self.backend.voice_flags(self.voice.guild_id, self.voice.channel_id,
+                                           self.voice.self_mute, self.voice.self_deaf)
+        except Exception as exc:
+            self.notify(f"voice update failed: {exc}", severity="error")
+        self._refresh_voice()
+
+    def action_voice_mute(self) -> None:
+        if self.voice is None:
+            self.notify("not in a voice channel — press V to join one")
+            return
+        self.voice.toggle_mute()
+        if not self.voice.self_mute and not self.audio.transport:
+            self.notify("others now see you unmuted, but no audio is sent in monitoring mode", severity="warning")
+        self.run_worker(self._push_voice_flags(), exit_on_error=False)
+
+    def action_voice_deaf(self) -> None:
+        if self.voice is None:
+            self.notify("not in a voice channel — press V to join one")
+            return
+        self.voice.toggle_deaf()
+        self.run_worker(self._push_voice_flags(), exit_on_error=False)
+
+    def action_voice_ptt(self) -> None:
+        if self.voice is None:
+            self.notify("not in a voice channel — press V to join one")
+            return
+        self.voice.toggle_activation()
+        self.cfg.voice_activation = self.voice.activation
+        self.persist("voice", "activation", self.voice.activation)
+        self._refresh_voice()
+
+    def action_voice_leave(self) -> None:
+        if self.voice is None:
+            self.notify("not in a voice channel")
+            return
+        session, self.voice = self.voice, None
+        if self.me is not None:
+            self.roster.update(VoiceState(self.me.id, None, session.guild_id))
+        self._refresh_voice()
+        if self.backend is not None:
+            self.run_worker(self.backend.voice_leave(session.guild_id), exit_on_error=False)
+        self.notify(f"left {session.channel_name}")
+
+    def _on_voice_state(self, state: VoiceState) -> None:
+        if not state.name and state.user_id in self.users:
+            state.name = self.users[state.user_id].display
+        self.roster.update(state)
+        if self.me is not None and state.user_id == self.me.id and self.voice is not None:
+            if state.channel_id is None:
+                self.voice = None  # disconnected / kicked
+                self.notify("you left the voice channel")
+            elif state.channel_id != self.voice.channel_id:
+                chan = self.channel_index.get(state.channel_id)
+                self.voice.channel_id = state.channel_id
+                self.voice.channel_name = chan.label if chan else state.channel_id
+        self._refresh_voice()
+
+    # ------------------------------------------------------------- read state
+    def action_mark_read(self) -> None:
+        lv = self.main.query_one("#channel-list", ListView)
+        item = lv.highlighted_child
+        if not isinstance(item, ChannelItem) or item.channel.is_category:
+            return
+        c = item.channel
+        self.unread.discard(c.id)
+        self.mentions.discard(c.id)
+        item.set_unread(False)
+        item.set_mention(False)
+        self._refresh_guild_mentions()
+        last = c.last_message_id or (self.messages.get(c.id) or [None])[-1]
+        last_id = last if isinstance(last, str) else getattr(last, "id", None)
+        if last_id and self.backend is not None:
+            self.run_worker(self.backend.ack(c.id, last_id), exit_on_error=False)
+        self.notify(f"marked {c.label} as read")
+
+    # ------------------------------------------------------------- accounts
+    def action_accounts(self) -> None:
+        if isinstance(self.screen, (AccountsScreen, LoginScreen)):
+            return
+        status = self.status if self.status in ("online", "idle", "dnd", "invisible") else "online"
+        self.push_screen(AccountsScreen(self.sessions, self.me.id if self.me else None, status),
+                         self._accounts_result)
+
+    def _accounts_result(self, result: tuple[str, str] | None) -> None:
+        if result is None:
+            return
+        kind, uid = result
+        if kind == "switch":
+            self.run_worker(self.switch_account(uid), exit_on_error=False)
+        elif kind == "add":
+            self.run_worker(self.cmd_login(""), exit_on_error=False)
+        elif kind == "remove":
+            acc = next((a for a in self.sessions.accounts if a.user_id == uid), None)
+            if acc is None:
+                return
+            self.push_screen(
+                PickerScreen(f"Remove {acc.handle} from this computer? (the account itself is not touched)",
+                             [("✕ Yes, remove it", "yes"), ("Cancel", "no")], filterable=False),
+                lambda c: self.run_worker(self.remove_account(uid), exit_on_error=False) if c == "yes" else None)
+
+    async def remove_account(self, user_id: str) -> None:
+        active = self.me is not None and self.me.id == user_id
+        self.sessions.forget(user_id)
+        if not active:
+            self.notify("account removed")
+            return
+        await self.disconnect()
+        self.token = None
+        nxt = self.sessions.accounts[0] if self.sessions.accounts else None
+        if nxt is not None:
+            self.sessions.switch(nxt.user_id)
+            self.connect(nxt.token)
+        else:
+            self.show_login("account removed — log in again")
+
+    # ------------------------------------------------------------- settings
+    def settings_values(self) -> dict[str, Any]:
+        c = self.cfg
+        return {
+            "theme": self.theme_name, "font": self.typo.name, "density": c.density, "images": c.images,
+            "gif_autoplay": c.gif_autoplay, "load_media": c.load_media,
+            "default_encryption": c.default_encryption, "default_xor_key": c.default_xor_key,
+            "notify_level": self.notifier.level, "bell": self.notifier.bell, "flash": self.notifier.flash,
+            "voice_input": c.voice_input, "voice_output": c.voice_output, "voice_volume": c.voice_volume,
+            "voice_activation": c.voice_activation, "api_base_url": c.api_base_url,
+            "auto_open_captcha_browser": c.auto_open_captcha_browser, "strict_api_only": c.strict_api_only,
+        }
+
+    def action_settings(self) -> None:
+        if isinstance(self.screen, (SettingsScreen, LoginScreen)):
+            return
+        audio = self.audio
+        note = ("Audio: " + audio.reason() + (f" ({audio.error})" if audio.error else "")
+                + ". Device choices are saved for when audio is available.")
+        self.push_screen(SettingsScreen(self.settings_values(), (audio.input_devices, audio.output_devices), note))
+
+    def apply_setting(self, name: str, value: Any) -> str | None:
+        """Apply one setting now and save it to config.toml. Returns an error message or None."""
+        c = self.cfg
+        if name == "theme":
+            self.apply_theme(value)
+        elif name == "font":
+            self.apply_font(value)
+        elif name == "density":
+            c.density = value
+            self.renderer.compact = value == "compact"
+            self._rerender_messages()
+            self.persist("ui", "density", value)
+        elif name == "images":
+            c.images = value
+            self.renderer.images = value
+            self._rerender_messages()
+            self.persist("ui", "images", value)
+        elif name in ("gif_autoplay",):
+            c.gif_autoplay = bool(value)
+            self.persist("chat", "gif_autoplay", bool(value))
+        elif name == "load_media":
+            c.load_media = bool(value)
+            self.media_cache._errors.clear()
+            self._media_requested.clear()
+            self._rerender_messages()
+            self.persist("media", "load", bool(value))
+        elif name == "default_xor_key":
+            c.default_xor_key = str(value)
+            self.persist("chat", "default_xor_key", str(value))
+            if c.default_encryption == "xor":
+                return self.apply_setting("default_encryption", "xor")
+        elif name == "default_encryption":
+            if value == "xor" and not c.default_xor_key:
+                return "set an XOR key first (field below), then choose XOR"
+            c.default_encryption = value
+            if value == "off":
+                self.cipher.disarm()
+            else:
+                self.cipher.arm(Spec(value, c.default_xor_key if value == "xor" else None, ""), None)
+            self.persist("chat", "default_encryption", value)
+        elif name == "notify_level":
+            self.notifier.level = value
+            self.store.set_setting("notify", value)
+            self.persist("notify", "level", value)
+        elif name in ("bell", "flash"):
+            setattr(self.notifier, name, bool(value))
+            self.store.set_setting(name, bool(value)) if name == "bell" else None
+            self.persist("notify", name, bool(value))
+            self._refresh_topbar()
+        elif name in ("voice_input", "voice_output", "voice_volume", "voice_activation"):
+            setattr(c, name, value)
+            self.persist("voice", name.removeprefix("voice_"), value)
+            if name == "voice_activation" and self.voice is not None:
+                self.voice.activation = value
+                self._refresh_voice()
+        elif name == "api_base_url":
+            trial = Config(api_base_url=str(value).rstrip("/"))
+            try:
+                trial.validate()
+            except ConfigError as exc:
+                return str(exc)
+            c.api_base_url = trial.api_base_url
+            if c.gateway_auto:
+                c.discovered_gateway_url = ""
+            if GUARD.installed:
+                GUARD.allow([c.api_host])
+            self.persist("api", "base_url", c.api_base_url)
+            self.notify("API_BASE_URL saved — used from the next (re)connect")
+        elif name == "auto_open_captcha_browser":
+            c.auto_open_captcha_browser = bool(value)
+            self.persist("captcha", "auto_open_browser", bool(value))
+        elif name == "strict_api_only":
+            c.strict_api_only = bool(value)
+            if value:
+                from ..privacy import lock_down
+
+                lock_down(list(c.allowed_hosts) + ([*c.media_hosts] if c.media_enabled else []))
+            else:
+                GUARD.uninstall()
+            self.persist("privacy", "strict_api_only", bool(value))
+            self._refresh_bars()
+        else:
+            return f"unknown setting {name}"
+        return None
+
+    def reconnect_soon(self) -> None:
+        self.run_worker(self.cmd_reconnect(""), exit_on_error=False)
+
+    def _encrypt_message(self, msg: Message) -> None:
+        modes = [("ROT13", "rot13"), ("Base64", "base64"), ("Reverse", "reverse"), ("Leet", "leet"),
+                 ("XOR with a key…", "xor")]
+
+        def chosen(mode: str | None) -> None:
+            if not mode:
+                return
+            if mode == "xor":
+                self.push_screen(PromptScreen("XOR key", "key", password=True),
+                                 lambda key: self._do_encrypt(msg, "xor", key) if key else None)
+            else:
+                self._do_encrypt(msg, mode, None)
+
+        self.push_screen(PickerScreen("Encrypt this message as…", modes, filterable=False), chosen)
+
+    def _do_encrypt(self, msg: Message, mode: str, key: str | None) -> None:
+        try:
+            wire = self.cipher.encode_once(Spec(mode, key, ""), msg.content)
+        except FunCryptError as exc:
+            self.notify(str(exc), severity="error")
+            return
+        self.editing = msg
+        self.run_worker(self.finish_edit(wire), exit_on_error=False)
 
     # ------------------------------------------------------------- CAPTCHA
     async def solve_captcha(self, challenge: CaptchaChallenge, action: str) -> CaptchaSolution | None:
@@ -419,6 +989,9 @@ class KaoriApp(App[None]):
         self.reply_to = self.editing = None
         self.typing_now, self.member_lists = {}, {}
         self.renderer.my_id = None
+        self.roster.clear()
+        self.voice = None
+        self._refresh_voice()
         self._refresh_compose_mode()
 
     @property
@@ -461,7 +1034,9 @@ class KaoriApp(App[None]):
             return
         self._refresh_topbar()
         hosts = [] if self.offline else sorted(self.cfg.allowed_hosts)
-        self.main.query_one(StatusBar).show(HINT, self.palette, hosts, strict=GUARD.installed or self.offline)
+        self.main.query_one(StatusBar).show("F1 help · F7 settings", self.palette, hosts,
+                                            strict=GUARD.installed or self.offline)
+        self._refresh_hints()
 
     # ------------------------------------------------------------- startup
     @work(exclusive=True, group="startup")
@@ -486,6 +1061,13 @@ class KaoriApp(App[None]):
             return
         self.users[self.me.id] = self.me
         self.renderer.my_id = self.me.id
+        try:
+            for state in self.backend.voice_states():
+                self.roster.update(state)
+        except Exception:
+            log.exception("voice states unavailable")
+        if self.token:
+            self.sessions.set_status(self.me.id, "online")
         self._refresh_bars()
         await self._populate_guilds()
         if self.guilds:
@@ -563,16 +1145,26 @@ class KaoriApp(App[None]):
     async def _populate_channels(self) -> None:
         lv = self.main.query_one("#channel-list", ListView)
         await lv.clear()
-        items = [ChannelItem(c, self.symbols) for c in self.channels.get(self.active_guild or "", [])]
+        chans = self.channels.get(self.active_guild or "", [])
+        if self.active_guild == DM_GUILD_ID:
+            unread = [c for c in chans if c.id in self.unread or c.id in self.mentions]
+            if unread:  # unread conversations first, in their own section
+                rest = [c for c in chans if c not in unread]
+                chans = ([Channel("hdr-unread", "Unread", 4, DM_GUILD_ID)] + unread
+                         + [Channel("hdr-all", "All messages", 4, DM_GUILD_ID)] + rest)
+        items = [ChannelItem(c, self.symbols) for c in chans]
         await lv.extend(items)
+        self._refresh_voice()
         for item in items:
             item.set_unread(item.channel.id in self.unread)
             item.set_mention(item.channel.id in self.mentions)
         self._refresh_titles()
 
     async def select_channel(self, channel: Channel) -> None:
+        if channel.is_voice:
+            await self.join_voice(channel)
+            return
         if not channel.is_text:
-            self.notify("voice channels are not supported in a terminal", severity="warning")
             return
         if self.active_channel is None or self.active_channel.id != channel.id:
             self.reply_to = self.editing = None
@@ -774,6 +1366,10 @@ class KaoriApp(App[None]):
             await self._process_input(text)
 
     async def _process_input(self, text: str) -> None:
+        dropped = self._dropped_file(text)
+        if dropped is not None and self.editing is None:
+            await self.send_files([dropped])
+            return
         if self.editing is not None and not text.startswith("/"):
             await self.finish_edit(text)
             return
@@ -1073,6 +1669,10 @@ class KaoriApp(App[None]):
     def action_pick_message(self) -> None:
         if self.active_channel is None:
             return
+        selected = self.log_view.selected_message if self.ui_ready else None
+        if selected is not None and self.main.focused is self.log_view:
+            self._message_chosen(selected)
+            return
         msgs = list(reversed(self.messages.get(self.active_channel.id, [])[-60:]))
         items = [(self._message_label(m), m) for m in msgs]
         self.push_screen(PickerScreen("Pick a message (newest first)", items), self._message_chosen)
@@ -1085,6 +1685,16 @@ class KaoriApp(App[None]):
         actions: list[tuple[str, Any]] = [("↩ Reply", ("reply", None))]
         if own:
             actions += [("✎ Edit", ("edit", None)), ("✕ Delete", ("delete", None))]
+        if msg.media:
+            kind = "GIF" if msg.media[0].is_gif else "image"
+            actions.append((f"🖼 Open {kind}" + (f" (1 of {len(msg.media)})" if len(msg.media) > 1 else ""),
+                            ("open", None)))
+        actions.append(("⧉ Copy text", ("copy", None)))
+        decoded = self.cipher.incoming(msg.content)
+        if decoded is not None and not decoded.ok:
+            actions.append(("🔓 Decrypt with a key…", ("decrypt", None)))
+        elif own and decoded is None:
+            actions.append(("🔒 Encrypt this message (edit in place)…", ("encrypt", None)))
         reacted = {r.emoji for r in msg.reactions if r.me}
         for emoji in self.quick_reactions:
             actions.append((f"{'Remove' if emoji in reacted else 'React'} {emoji} on Discord", ("dreact", emoji)))
@@ -1094,7 +1704,6 @@ class KaoriApp(App[None]):
             actions.append((f"{'Remove' if emoji in mine else 'Add'} local-only mark {emoji}", ("react", emoji)))
         actions += [
             ("❝ Quote into input", ("quote", None)),
-            ("⧉ Copy text (input + clipboard)", ("copy", None)),
             (f"⌕ More from {msg.author.display}", ("author", None)),
         ]
         self.push_screen(
@@ -1107,7 +1716,14 @@ class KaoriApp(App[None]):
             return
         kind, arg = choice
         composer = self.main.query_one("#composer", Input)
-        if kind == "reply":
+        if kind == "open":
+            self.run_worker(self.open_media(msg), exit_on_error=False)
+        elif kind == "decrypt":
+            self.push_screen(PromptScreen("XOR key for this message", "key", password=True),
+                             lambda key: self.cmd_key(key) if key else None)
+        elif kind == "encrypt":
+            self._encrypt_message(msg)
+        elif kind == "reply":
             self.start_reply(msg)
         elif kind == "edit":
             self.start_edit(msg)
@@ -1854,6 +2470,8 @@ class KaoriApp(App[None]):
             await self._populate_guilds()
             if self.active_guild == gid:
                 await self.select_guild(self.guilds[0].id if self.guilds else DM_GUILD_ID)
+        elif event.kind == "voice_state":
+            self._on_voice_state(event.data)
         elif event.kind == "auth_failed":
             await self._session_rejected(str(event.data))
         elif event.kind == "guild_create":

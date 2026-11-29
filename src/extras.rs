@@ -29,10 +29,10 @@ pub fn expand(text: &str, ascii: bool) -> String {
     while let Some(pos) = rest.find(['`', ':']) {
         let (before, after) = rest.split_at(pos);
         out.push_str(before);
-        if after.starts_with('`') {
+        if let Some(tail) = after.strip_prefix('`') {
             in_code = !in_code;
             out.push('`');
-            rest = &after[1..];
+            rest = tail;
             continue;
         }
         if !in_code

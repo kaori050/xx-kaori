@@ -3,13 +3,13 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::accounts::AccountStore;
-use crate::app::{App, Focus, Overlay};
+use crate::app::{App, Focus, Hit, Overlay, Pane};
 use crate::config::Config;
 use crate::extras::LocalState;
 use crate::net::AppEvent;
@@ -171,7 +171,9 @@ async fn settings_apply_and_save_to_config() {
     app.on_key(key(KeyCode::Down));
     app.on_key(key(KeyCode::Enter)); // font -> bold-headers
     assert_eq!(app.cfg.font_style, "bold-headers");
-    app.on_key(key(KeyCode::Right)); // Chat & media
+    for _ in 0..3 {
+        app.on_key(key(KeyCode::Right)); // Colours → Avatar → Chat & media
+    }
     for _ in 0..3 {
         app.on_key(key(KeyCode::Down));
     }
@@ -189,7 +191,7 @@ async fn settings_apply_and_save_to_config() {
     app.on_key(key(KeyCode::Enter));
     assert_eq!(app.cfg.default_encryption, "xor");
     assert!(app.cipher.status().unwrap().starts_with("ENC:XOR"));
-    app.on_key(key(KeyCode::Right));
+    app.on_key(key(KeyCode::Right)); // Voice
     app.on_key(key(KeyCode::Right)); // Network
     app.on_key(key(KeyCode::Enter));
     for _ in 0..40 {
@@ -211,7 +213,7 @@ async fn settings_apply_and_save_to_config() {
 }
 
 #[tokio::test]
-async fn voice_monitoring_controls() {
+async fn voice_controls_and_speaking_indicators() {
     let (mut app, mut rx) = demo_app(None);
     pump(&mut app, &mut rx).await;
     let lounge = app.st.channel("112").cloned().unwrap();
@@ -220,13 +222,30 @@ async fn voice_monitoring_controls() {
     assert!(app.voice.is_some());
     assert_eq!(app.st.roster.in_channel("112").len(), 3, "you joined");
     let s = screen(&app, 160, 45);
-    assert!(s.contains("VOICE") && s.contains("Mic: off") && s.contains("monitoring mode"));
+    assert!(s.contains("VOICE") && s.contains("Mic on") && s.contains("Leave"), "{s}");
+    // demo: Bob "speaks" → speaking ring in the channel list and the dock
+    wait(&mut app, &mut rx, 50).await;
+    app.tick = 0;
+    app.on_tick();
+    assert!(app.engine.shared.is_speaking("4"));
+    let s = screen(&app, 160, 45);
+    let dock = s.lines().find(|l| l.contains("VOICE") && l.contains("Leave")).unwrap_or_default();
+    assert!(s.contains("◉ Bob") && dock.contains("Bob"), "{s}");
     app.on_key(key(KeyCode::Esc));
     app.on_key(key(KeyCode::Char('m')));
     pump(&mut app, &mut rx).await;
     let v = app.voice.clone().unwrap();
-    assert!(!v.self_mute && !v.self_deaf);
-    assert!(app.st.roster.in_channel("112").iter().any(|s| s.user_id == "1" && !s.self_mute));
+    assert!(v.self_mute && !v.self_deaf);
+    assert!(app.engine.shared.muted.load(std::sync::atomic::Ordering::Relaxed), "audio engine follows the mute flag");
+    assert!(app.st.roster.in_channel("112").iter().any(|s| s.user_id == "1" && s.self_mute));
+    app.on_key(key(KeyCode::Char('d')));
+    assert!(app.engine.shared.deafened.load(std::sync::atomic::Ordering::Relaxed));
+    // the voice panel (top bar → Voice) lists channels and the people in yours
+    app.on_key(key(KeyCode::Char('v')));
+    assert!(matches!(app.overlay, Overlay::Voice(_)));
+    let s = screen(&app, 160, 45);
+    assert!(s.contains("In this channel") && s.contains("gaming") && s.contains("◀ you"), "{s}");
+    app.on_key(key(KeyCode::Esc));
     app.on_key(key(KeyCode::Char('p')));
     assert!(app.voice.as_ref().unwrap().ptt);
     app.on_key(key(KeyCode::Char('l')));
@@ -343,6 +362,269 @@ async fn pickers_bookmarks_and_narrow_screens() {
     }
 }
 
+// ----------------------------------------------------------------------------- mouse
+fn mouse(app: &mut App, kind: MouseEventKind, x: u16, y: u16) {
+    app.on_mouse(MouseEvent { kind, column: x, row: y, modifiers: KeyModifiers::NONE });
+}
+
+/// Render, find the on-screen region for `want`, check hit-testing resolves to it, click it.
+fn click(app: &mut App, want: impl Fn(&Hit) -> bool) -> (u16, u16) {
+    screen(app, 160, 45);
+    let found = app.hits.borrow().iter().rev().find(|(_, h)| want(h)).map(|(r, h)| (r.x, r.y, h.clone()));
+    let Some((x, y, h)) = found else { panic!("nothing clickable like that on screen") };
+    assert_eq!(app.hit_at(x, y), Some(h), "hit-test at ({x},{y}) resolves to the drawn element");
+    mouse(app, MouseEventKind::Down(MouseButton::Left), x, y);
+    (x, y)
+}
+
+#[tokio::test]
+async fn mouse_top_bar_panels_messages_and_dialogs() {
+    let (mut app, mut rx) = demo_app(None);
+    pump(&mut app, &mut rx).await;
+    screen(&app, 160, 45);
+    wait(&mut app, &mut rx, 300).await;
+    // top bar tabs
+    let s = screen(&app, 160, 45);
+    for t in ["1 Chat", "2 Voice", "3 Accounts", "4 Settings", "5 Colours", "6 Avatar", "7 Help"] {
+        assert!(s.lines().next().unwrap().contains(t), "tab {t} in the top bar");
+    }
+    click(&mut app, |h| *h == Hit::Tab(3));
+    assert!(matches!(&app.overlay, Overlay::Settings(s) if s.tab == 0));
+    assert_eq!(app.active_tab(), 3);
+    screen(&app, 160, 45);
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 0, 44); // outside the dialog
+    assert!(matches!(app.overlay, Overlay::None), "click outside closes");
+    click(&mut app, |h| *h == Hit::Tab(4));
+    assert!(matches!(&app.overlay, Overlay::Settings(s) if s.tab == App::TAB_COLOURS));
+    click(&mut app, |h| *h == Hit::SettingOpt(1, 2)); // accent: magenta swatch
+    assert_eq!(app.cfg.accent_color, "magenta");
+    assert_eq!(app.palette().accent, crate::ui::theme::parse_color("magenta").unwrap());
+    click(&mut app, |h| *h == Hit::SettingsTab(App::TAB_VOICE));
+    assert!(matches!(&app.overlay, Overlay::Settings(s) if s.tab == App::TAB_VOICE));
+    click(&mut app, |h| *h == Hit::AccountChip);
+    assert!(matches!(app.overlay, Overlay::Accounts(_)));
+    app.overlay = Overlay::None;
+    // servers & channels
+    click(&mut app, |h| *h == Hit::Guild(2));
+    assert_eq!(app.active_guild.as_deref(), Some("200"));
+    click(&mut app, |h| *h == Hit::Guild(1));
+    let themes = app.chan_list.iter().position(|c| c.label() == "themes").unwrap();
+    click(&mut app, |h| *h == Hit::Channel(themes));
+    assert_eq!(app.active_channel.as_deref(), Some("111"));
+    assert_eq!(app.focus, Focus::Input);
+    click(&mut app, |h| *h == Hit::Channel(0));
+    pump(&mut app, &mut rx).await;
+    wait(&mut app, &mut rx, 300).await;
+    // messages: click selects, second click opens the actions menu, right-click too
+    let (x, y) = click(&mut app, |h| matches!(h, Hit::Message(_)));
+    let Some(Hit::Message(i)) = app.hit_at(x, y) else { panic!() };
+    assert_eq!((app.msg_sel, app.focus), (Some(i), Focus::Messages));
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, y);
+    assert!(matches!(&app.overlay, Overlay::Menu(m) if m.items.iter().any(|(l, _)| l == "↩ Reply")));
+    click(&mut app, |h| *h == Hit::Row(0)); // "Reply"
+    assert!(app.reply_to.is_some() && app.focus == Focus::Input);
+    app.reply_to = None;
+    screen(&app, 160, 45);
+    let (x, y) = app.hits.borrow().iter().rev().find(|(_, h)| matches!(h, Hit::Message(_))).map(|(r, _)| (r.x, r.y)).unwrap();
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Right), x, y);
+    assert!(matches!(app.overlay, Overlay::Menu(_)), "right-click = actions");
+    app.overlay = Overlay::None;
+    // wheel scrolls the chat (and loads history at the top)
+    let chat = app.hits.borrow().iter().find(|(_, h)| *h == Hit::Pane(Pane::Chat)).map(|(r, _)| (r.x + 2, r.y + 2)).unwrap();
+    app.msg_sel = None;
+    mouse(&mut app, MouseEventKind::ScrollUp, chat.0, chat.1);
+    let after_one = app.msg_sel.unwrap();
+    mouse(&mut app, MouseEventKind::ScrollUp, chat.0, chat.1);
+    assert!(app.msg_sel.unwrap() < after_one);
+    mouse(&mut app, MouseEventKind::ScrollDown, chat.0, chat.1);
+    assert_eq!(app.msg_sel, Some(after_one));
+    // input box
+    click(&mut app, |h| *h == Hit::Input);
+    assert_eq!(app.focus, Focus::Input);
+    // members → profile card with "send a DM"
+    click(&mut app, |h| matches!(h, Hit::Member(id) if id == "3"));
+    assert!(matches!(&app.overlay, Overlay::Menu(m) if m.items.iter().any(|(l, _)| l.contains("direct message"))));
+    click(&mut app, |h| *h == Hit::Row(0));
+    assert_eq!(app.active_channel.as_deref(), Some("900"), "existing DM with Alice opened");
+    // images: click opens the viewer, the wheel zooms
+    app.select_guild("100", true);
+    pump(&mut app, &mut rx).await;
+    screen(&app, 160, 45);
+    wait(&mut app, &mut rx, 300).await;
+    app.msg_sel = None;
+    click(&mut app, |h| matches!(h, Hit::Media(_, _)));
+    assert!(matches!(app.overlay, Overlay::Viewer(_)), "click on a picture opens it");
+    mouse(&mut app, MouseEventKind::ScrollUp, 50, 10);
+    mouse(&mut app, MouseEventKind::ScrollUp, 50, 10);
+    let Overlay::Viewer(v) = &app.overlay else { panic!() };
+    assert!(v.zoom > 1.4);
+    assert!(screen(&app, 160, 45).contains("zoom 1.6×"));
+    app.on_key(key(KeyCode::Esc));
+    // dock hints are buttons too
+    app.focus = Focus::Messages;
+    click(&mut app, |h| *h == Hit::Key(KeyCode::Char('v')));
+    assert!(matches!(app.overlay, Overlay::Voice(_)));
+    // click a voice channel row → join; dock buttons toggle mic / sound / leave
+    let lounge = app.voice_channels().iter().position(|c| c.id == "112").unwrap();
+    click(&mut app, |h| *h == Hit::Row(lounge));
+    pump(&mut app, &mut rx).await;
+    assert_eq!(app.voice.as_ref().map(|v| v.channel_id.as_str()), Some("112"));
+    app.overlay = Overlay::None;
+    click(&mut app, |h| *h == Hit::VoiceBtn("mute"));
+    assert!(app.voice.as_ref().unwrap().self_mute);
+    click(&mut app, |h| *h == Hit::VoiceBtn("leave"));
+    assert!(app.voice.is_none());
+}
+
+#[tokio::test]
+async fn keyboard_top_bar_and_tab_shortcuts() {
+    let (mut app, mut rx) = demo_app(None);
+    pump(&mut app, &mut rx).await;
+    app.on_key(key(KeyCode::Tab)); // input → top bar
+    assert_eq!(app.focus, Focus::Bar);
+    app.on_key(key(KeyCode::Right));
+    app.on_key(key(KeyCode::Right));
+    app.on_key(key(KeyCode::Enter));
+    assert!(matches!(app.overlay, Overlay::Accounts(_)));
+    app.on_key(key(KeyCode::Esc));
+    app.on_key(KeyEvent::new(KeyCode::Char('6'), KeyModifiers::ALT));
+    assert!(matches!(&app.overlay, Overlay::Settings(s) if s.tab == App::TAB_AVATAR));
+    app.on_key(KeyEvent::new(KeyCode::Char('7'), KeyModifiers::ALT));
+    assert!(matches!(app.overlay, Overlay::Help));
+    app.on_key(key(KeyCode::Esc));
+    app.focus = Focus::Messages;
+    app.on_key(key(KeyCode::Char('2')));
+    assert!(matches!(app.overlay, Overlay::Voice(_)));
+}
+
+#[tokio::test]
+async fn colours_accent_hex_border_and_nicks_are_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let (mut app, mut rx) = demo_app(Some(path.clone()));
+    pump(&mut app, &mut rx).await;
+    let before = app.palette();
+    app.apply_setting("accent_hex", "12ab34").unwrap();
+    assert_eq!(app.cfg.accent_color, "#12ab34");
+    assert_eq!(app.palette().accent, ratatui::style::Color::Rgb(0x12, 0xab, 0x34));
+    assert!(app.apply_setting("accent_hex", "#zzzzzz").is_err(), "bad hex refused");
+    app.apply_setting("border", "accent").unwrap();
+    assert_ne!(app.palette().border, before.border);
+    app.apply_setting("nicks", "mono").unwrap();
+    assert_eq!(app.nick("3"), app.palette().text);
+    app.apply_setting("avatar_frame", "lime").unwrap();
+    app.open_settings_at(App::TAB_COLOURS);
+    let s = screen(&app, 160, 45);
+    assert!(s.contains("preview") && s.contains("██") && s.contains("Custom accent"), "{s}");
+    let t: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+    assert_eq!(t["colors"]["accent"].as_str(), Some("#12ab34"));
+    assert_eq!(t["colors"]["border"].as_str(), Some("accent"));
+    assert_eq!(t["colors"]["nicks"].as_str(), Some("mono"));
+    assert_eq!(t["avatar"]["frame"].as_str(), Some("lime"));
+    // reloading the file gives the same colours
+    let cfg = crate::config::load(Some(&path), Some(std::path::Path::new("/nonexistent")), &HashMap::new()).unwrap();
+    assert_eq!((cfg.accent_color.as_str(), cfg.nick_colors.as_str()), ("#12ab34", "mono"));
+    app.overlay = Overlay::Settings(crate::app::Settings { tab: App::TAB_COLOURS, item: 6, editing: None });
+    app.on_key(key(KeyCode::Enter)); // "Reset colours"
+    assert_eq!((app.cfg.accent_color.as_str(), app.cfg.border_color.as_str()), ("theme", "theme"));
+}
+
+#[tokio::test]
+async fn avatar_pick_preview_styles_and_upload() {
+    let dir = tempfile::tempdir().unwrap();
+    let pic = dir.path().join("me.png");
+    std::fs::write(&pic, crate::media::demo_image(7, 64, 48, 1)).unwrap();
+    let (mut app, mut rx) = demo_app(Some(dir.path().join("config.toml")));
+    pump(&mut app, &mut rx).await;
+    app.pick_avatar();
+    let Overlay::Files(f) = &mut app.overlay else { panic!("file picker") };
+    assert_eq!(f.purpose, crate::app::PickFor::Avatar);
+    f.dir = dir.path().to_path_buf();
+    f.entries = crate::app::list_dir(dir.path());
+    f.sel = 0;
+    screen(&app, 160, 45);
+    app.on_key(key(KeyCode::Enter));
+    assert_eq!(app.cfg.avatar_path, pic.display().to_string());
+    assert!(matches!(&app.overlay, Overlay::Settings(s) if s.tab == App::TAB_AVATAR));
+    screen(&app, 160, 45);
+    wait(&mut app, &mut rx, 300).await;
+    assert!(app.avatar_image().is_some(), "local avatar loaded");
+    for style in ["photo", "pixel", "ascii", "initials"] {
+        app.apply_setting("avatar_style", style).unwrap();
+        let s = screen(&app, 160, 45);
+        assert!(s.contains(&format!("preview · {style}")), "{style}:\n{s}");
+    }
+    app.apply_setting("avatar_style", "pixel").unwrap();
+    assert!(screen(&app, 160, 45).contains('▀'), "pixel avatar drawn with half-blocks");
+    app.overlay = Overlay::Settings(crate::app::Settings { tab: App::TAB_AVATAR, item: 1, editing: None });
+    app.on_key(key(KeyCode::Enter)); // upload
+    wait(&mut app, &mut rx, 300).await;
+    assert_eq!(app.st.me.as_ref().and_then(|u| u.avatar.clone()).as_deref(), Some("demoavatar"));
+    assert!(app.notices.iter().any(|n| n.text.contains("avatar updated")));
+    // shown on the account card too
+    app.overlay = Overlay::Accounts(0);
+    assert!(screen(&app, 160, 45).contains("you"));
+}
+
+#[tokio::test]
+async fn real_terminal_graphics_path_is_used_when_supported() {
+    let (mut app, mut rx) = demo_app(None);
+    pump(&mut app, &mut rx).await;
+    screen(&app, 160, 45);
+    wait(&mut app, &mut rx, 300).await;
+    assert!(!app.graphics(), "no picker → colour half-blocks");
+    let mut picker = ratatui_image::picker::Picker::halfblocks();
+    picker.set_protocol_type(ratatui_image::picker::ProtocolType::Kitty);
+    app.picker = Some(picker);
+    assert!(app.graphics());
+    screen(&app, 160, 45);
+    assert!(app.gfx.borrow().keys().any(|k| k.starts_with("chat|")), "inline picture encoded for the terminal");
+    let msg = app.messages().iter().find(|m| m.author.username == "bob" && !m.media().is_empty()).cloned().unwrap();
+    app.open_media(&msg, 0);
+    let s = screen(&app, 160, 45);
+    assert!(s.contains("real pixels"), "{s}");
+    app.apply_setting("images", "blocks").unwrap();
+    assert!(!app.graphics(), "Settings can force half-blocks");
+}
+
+#[tokio::test]
+async fn voice_server_handshake_and_fallback_without_audio() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let cfg = Config { console_mode: "off".into(), voice_input: "none".into(), voice_output: "none".into(), ..Config::default() };
+    let mut app = App::new(cfg, HashMap::new(), AccountStore::open(None), LocalState::open(None), tx, None);
+    app.st.me = Some(crate::api::models::User { id: "1".into(), username: "me".into(), ..Default::default() });
+    let ch = crate::api::models::Channel { id: "555".into(), name: Some("vc".into()), kind: 2, guild_id: Some("100".into()), ..Default::default() };
+    app.join_voice(&ch);
+    let v = app.voice.clone().unwrap();
+    if !crate::voice::audio_built() {
+        assert!(matches!(v.link, crate::voice::Link::Monitoring(_)));
+        return;
+    }
+    assert!(!v.self_mute && v.link == crate::voice::Link::Joining, "real voice joins unmuted");
+    let gw = |name: &str, d: serde_json::Value| AppEvent::Gw(crate::gateway::GwEvent::Dispatch(name.into(), d));
+    app.on_event(gw("VOICE_SERVER_UPDATE", serde_json::json!({"guild_id": "100", "token": "t", "endpoint": "127.0.0.1:9"})));
+    assert_eq!(app.voice.as_ref().unwrap().link, crate::voice::Link::Joining, "still needs our session id");
+    app.on_event(gw("VOICE_STATE_UPDATE", serde_json::json!({"user_id": "1", "guild_id": "100", "channel_id": "555", "session_id": "sess"})));
+    assert_eq!(app.voice.as_ref().unwrap().link, crate::voice::Link::Connecting);
+    assert!(app.engine.live());
+    // nothing listens on 127.0.0.1:9 → the connection fails → monitoring mode, no crash
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        while let Ok(ev) = rx.try_recv() {
+            app.on_event(ev);
+        }
+        if matches!(app.voice.as_ref().map(|v| &v.link), Some(crate::voice::Link::Monitoring(_))) {
+            break;
+        }
+    }
+    let v = app.voice.clone().unwrap();
+    assert!(matches!(v.link, crate::voice::Link::Monitoring(_)), "fell back: {:?}", v.link);
+    assert!(v.self_mute && v.self_deaf);
+    assert!(app.notices.iter().any(|n| n.error && n.text.contains("monitoring mode")));
+    app.voice_action("leave");
+    assert!(app.voice.is_none() && !app.engine.live());
+}
+
 // ----------------------------------------------------------------------------- screenshots
 fn hex(c: ratatui::style::Color, default: &str) -> String {
     use ratatui::style::Color::*;
@@ -431,6 +713,18 @@ async fn screenshots() {
     std::fs::write("docs/settings.svg", svg(&app, 160, 46)).unwrap();
     app.overlay = Overlay::Help;
     std::fs::write("docs/help.svg", svg(&app, 160, 46)).unwrap();
+    app.cfg.accent_color = "magenta".into();
+    app.open_settings_at(App::TAB_COLOURS);
+    std::fs::write("docs/colours.svg", svg(&app, 160, 46)).unwrap();
+    app.cfg.accent_color = "theme".into();
+    app.open_settings_at(App::TAB_AVATAR);
+    app.cfg.avatar_style = "pixel".into();
+    std::fs::write("docs/avatar.svg", svg(&app, 160, 46)).unwrap();
+    app.overlay = Overlay::None;
+    app.voice_menu();
+    app.tick = 0;
+    app.on_tick();
+    std::fs::write("docs/voice.svg", svg(&app, 160, 46)).unwrap();
     app.overlay = Overlay::None;
     let msg = app.messages().iter().find(|m| m.author.username == "carol").cloned().unwrap();
     app.open_media(&msg, 0);

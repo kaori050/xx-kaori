@@ -29,6 +29,10 @@ pub enum AppEvent {
     Gifs(Result<Vec<(String, String, String)>, String>),
     Auth(AuthEvent),
     Notice(String),
+    Voice(crate::voice::VoiceEvent),
+    Devices(Vec<String>, Vec<String>),
+    Avatar(Result<User, String>),
+    DmOpened(Result<Value, String>),
 }
 
 #[derive(Debug, Clone)]
@@ -331,6 +335,55 @@ impl Net {
             };
             let _ = tx.send(AppEvent::Media(url, decoded));
         });
+    }
+}
+
+impl Net {
+    /// Upload a new profile avatar from a local image (re-encoded as a ≤512 px PNG).
+    pub fn set_avatar(&self, path: PathBuf) {
+        let tx = self.tx.clone();
+        let rest = match &self.kind {
+            Kind::Discord { rest, .. } => Some(rest.clone()),
+            Kind::Demo(_) => None,
+        };
+        let demo_me = match &self.kind {
+            Kind::Demo(d) => d.lock().ok().map(|d| d.me.clone()),
+            _ => None,
+        };
+        tokio::spawn(async move {
+            let uri = match tokio::task::spawn_blocking(move || media::avatar_data_uri(&path)).await {
+                Ok(Ok(u)) => u,
+                Ok(Err(e)) => {
+                    let _ = tx.send(AppEvent::Avatar(Err(e.0)));
+                    return;
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Avatar(Err(e.to_string())));
+                    return;
+                }
+            };
+            let r = match rest {
+                Some(rest) => rest.set_avatar(&uri).await.map_err(|e| err_text(&e)),
+                None => Ok(User { avatar: Some("demoavatar".into()), ..demo_me.unwrap_or_default() }),
+            };
+            let _ = tx.send(AppEvent::Avatar(r));
+        });
+    }
+
+    pub fn open_dm(&self, user_id: String) {
+        let tx = self.tx.clone();
+        match &self.kind {
+            Kind::Demo(_) => {
+                let _ = tx.send(AppEvent::DmOpened(Err("demo mode can't open new DMs".into())));
+            }
+            Kind::Discord { rest, .. } => {
+                let rest = rest.clone();
+                tokio::spawn(async move {
+                    let r = rest.open_dm(&user_id).await.map_err(|e| err_text(&e));
+                    let _ = tx.send(AppEvent::DmOpened(r));
+                });
+            }
+        }
     }
 }
 

@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
 use ratatui::text::Line;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
@@ -25,10 +26,12 @@ use crate::state::{Change, State};
 use crate::ui::fonts::{self, FontStyle};
 use crate::ui::input::LineEdit;
 use crate::ui::theme::{self, Palette};
-use crate::voice::{self, VoiceSession};
+use crate::voice::{self, Engine, Link, VoiceEvent, VoiceSession};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Focus {
+    /// the top navigation bar
+    Bar,
     Guilds,
     Channels,
     Messages,
@@ -43,15 +46,53 @@ pub enum Action {
     EncryptAs(String, &'static str),
     OpenMedia(String, usize),
     JumpTo(String, Option<String>),
-    JoinVoice(String),
-    Voice(&'static str),
     SwitchAccount(String),
     RemoveAccount(String),
     ConfirmRemoveAccount(String),
     AddAccount,
+    OpenDm(String),
+    Mention(String),
+    CopyText(String),
     Logout,
     ConfirmLogout,
     Noop,
+}
+
+/// Top-bar tabs: (label, short label for narrow terminals).
+pub const TABS: [(&str, &str); 7] = [("Chat", "Chat"), ("Voice", "Voice"), ("Accounts", "Acc"), ("Settings", "Set"), ("Colours", "Col"), ("Avatar", "Ava"), ("Help", "?")];
+
+/// Something on screen that reacts to the mouse. Rebuilt on every frame by the renderer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Hit {
+    Tab(usize),
+    AccountChip,
+    Guild(usize),
+    Channel(usize),
+    Message(usize),
+    Media(usize, usize),
+    Member(String),
+    Input,
+    /// wheel target
+    Pane(Pane),
+    /// behaves like pressing this key (dock hints)
+    Key(KeyCode),
+    VoiceBtn(&'static str),
+    /// click outside a dialog closes it
+    Backdrop,
+    /// a row of the open dialog's list
+    Row(usize),
+    SettingsTab(usize),
+    SettingItem(usize),
+    SettingOpt(usize, usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Pane {
+    Guilds,
+    Channels,
+    Chat,
+    Members,
+    Overlay,
 }
 
 pub struct Menu {
@@ -63,9 +104,41 @@ pub struct Menu {
 #[derive(Debug, Clone, PartialEq)]
 pub enum SettingKind {
     Choice(Vec<(&'static str, &'static str)>),
+    /// colour swatches: the first entry ("theme"/"accent") then the presets
+    Colour(&'static str),
+    /// audio devices from the OS (true = microphones)
+    Device(bool),
     Toggle,
     Text,
+    /// Enter runs it
+    Button,
+    /// live microphone level
+    Meter,
     Info,
+}
+
+impl SettingKind {
+    /// (label, value) options for choice-like kinds.
+    pub fn options(&self, devices: Option<&(Vec<String>, Vec<String>)>) -> Vec<(String, String)> {
+        match self {
+            SettingKind::Choice(o) => o.iter().map(|(l, v)| (l.to_string(), v.to_string())).collect(),
+            SettingKind::Colour(first) => {
+                let label = if *first == "theme" { "Theme default" } else { "Accent" };
+                std::iter::once((label.to_string(), first.to_string()))
+                    .chain(theme::ACCENTS.iter().map(|(n, l, _)| (l.to_string(), n.to_string())))
+                    .collect()
+            }
+            SettingKind::Device(input) => {
+                let list = devices.map(|d| if *input { d.0.clone() } else { d.1.clone() }).unwrap_or_default();
+                let none = if *input { "None — listen only" } else { "None — silent" };
+                std::iter::once(("System default".to_string(), "default".to_string()))
+                    .chain(list.into_iter().map(|n| (n.clone(), n)))
+                    .chain(std::iter::once((none.to_string(), "none".to_string())))
+                    .collect()
+            }
+            _ => vec![],
+        }
+    }
 }
 
 pub struct SettingItem {
@@ -96,9 +169,20 @@ pub struct Viewer {
     pub frame: usize,
     pub playing: bool,
     pub last: Instant,
+    /// 1.0 = fit to screen; up to 8×
+    pub zoom: f32,
+    /// -1..1 of the hidden part, when zoomed in
+    pub pan: (f32, f32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PickFor {
+    Send,
+    Avatar,
 }
 
 pub struct FilePicker {
+    pub purpose: PickFor,
     pub dir: PathBuf,
     pub entries: Vec<(String, bool)>,
     pub sel: usize,
@@ -139,6 +223,8 @@ pub enum Overlay {
     Files(FilePicker),
     Gifs(GifPicker),
     Prompt(Prompt),
+    /// voice panel; usize = selected row in the channel list
+    Voice(usize),
 }
 
 #[derive(Default)]
@@ -201,6 +287,18 @@ pub struct App {
     pub wanted_media: RefCell<Vec<String>>,
     pub bell_pending: bool,
     pub hq_request: Option<(String, u16, u16)>,
+    /// clickable regions of the last frame (later entries are on top)
+    pub hits: RefCell<Vec<(Rect, Hit)>>,
+    /// terminal graphics (Kitty / Sixel / iTerm2) — None = colour half-blocks
+    pub picker: Option<ratatui_image::picker::Picker>,
+    /// encoded terminal images, keyed by url|size|frame|zoom
+    pub gfx: RefCell<HashMap<String, ratatui_image::protocol::Protocol>>,
+    pub bar_sel: usize,
+    pub members_scroll: usize,
+    pub engine: Engine,
+    pub audio_devices: Option<(Vec<String>, Vec<String>)>,
+    /// the terminal reports key releases (true push-to-talk)
+    pub key_release: bool,
 }
 
 pub const HELP_KEYS: [(&str, &str); 22] = [
@@ -242,7 +340,6 @@ impl App {
         }
         let policy = Arc::new(RwLock::new(cfg.clone()));
         Self {
-            cfg,
             policy,
             env,
             accounts,
@@ -281,11 +378,61 @@ impl App {
             wanted_media: RefCell::new(vec![]),
             bell_pending: false,
             hq_request: None,
+            hits: RefCell::new(vec![]),
+            picker: None,
+            gfx: RefCell::new(HashMap::new()),
+            bar_sel: 0,
+            members_scroll: 0,
+            engine: Engine::new(cfg.voice_volume, &cfg.voice_sensitivity),
+            audio_devices: None,
+            key_release: false,
+            cfg,
         }
     }
 
+    /// Theme + accent/border choices; the focused border gently "breathes".
     pub fn palette(&self) -> Palette {
-        theme::palette(&self.cfg.theme)
+        let mut p = theme::customized(&self.cfg.theme, &self.cfg.accent_color, &self.cfg.border_color);
+        if !self.console {
+            let phase = (self.tick as f32 * 0.21).sin() * 0.5 + 0.5;
+            p.border_focus = theme::mix(theme::mix(p.border, p.border_focus, 0.55), p.border_focus, phase);
+        }
+        p
+    }
+
+    /// Nick colour according to Settings → Colours → Nicknames.
+    pub fn nick(&self, id: &str) -> ratatui::style::Color {
+        match self.cfg.nick_colors.as_str() {
+            "accent" => self.palette().accent2,
+            "mono" => self.palette().text,
+            _ => theme::nick_color(id),
+        }
+    }
+
+    pub fn graphics(&self) -> bool {
+        self.picker.as_ref().is_some_and(|p| p.protocol_type() != ratatui_image::picker::ProtocolType::Halfblocks)
+            && self.cfg.images == "auto"
+            && !self.console
+    }
+
+    /// Media key of my avatar: local file, else my Discord avatar. None → pixel identicon.
+    pub fn avatar_key(&self) -> Option<String> {
+        if !self.cfg.avatar_path.is_empty() {
+            return Some(format!("file://{}", self.cfg.avatar_path));
+        }
+        self.st.me.as_ref().and_then(|u| u.avatar_url(128)).filter(|_| self.cfg.load_media && !self.demo)
+    }
+    pub fn avatar_image(&self) -> Option<Arc<Decoded>> {
+        let key = self.avatar_key()?;
+        match self.media.get(&key) {
+            Some(d) => Some(d),
+            None => {
+                if self.media.error(&key).is_none() {
+                    self.wanted_media.borrow_mut().push(key);
+                }
+                None
+            }
+        }
     }
     pub fn font(&self) -> FontStyle {
         fonts::style(&self.cfg.font_style)
@@ -373,9 +520,10 @@ impl App {
         self.msg_sel = None;
         self.reply_to = None;
         self.editing = None;
-        self.voice = None;
+        self.leave_voice_quietly();
         self.guild_sel = 0;
         self.chan_sel = 0;
+        self.members_scroll = 0;
     }
 
     pub fn start(&mut self, demo: bool) {
@@ -606,11 +754,37 @@ impl App {
             }
             AppEvent::Auth(a) => self.on_auth(a),
             AppEvent::Notice(t) => self.error(t),
+            AppEvent::Voice(ev) => self.on_voice_event(ev),
+            AppEvent::Devices(i, o) => self.audio_devices = Some((i, o)),
+            AppEvent::Avatar(r) => match r {
+                Ok(u) => {
+                    if let Some(me) = self.st.me.as_mut() {
+                        me.avatar = u.avatar.clone();
+                    }
+                    self.notify("profile avatar updated on Discord");
+                }
+                Err(e) => self.error(format!("avatar upload failed: {e}")),
+            },
+            AppEvent::DmOpened(r) => match r {
+                Ok(v) => {
+                    let id = v.get("id").and_then(|x| x.as_str()).unwrap_or_default().to_string();
+                    if !id.is_empty() {
+                        self.st.apply("CHANNEL_CREATE", &v);
+                        self.select_guild(DM_GUILD, false);
+                        if let Some(c) = self.st.channel(&id).cloned() {
+                            self.open_channel(&c);
+                            self.focus = Focus::Input;
+                        }
+                    }
+                }
+                Err(e) => self.error(format!("can't open a DM: {e}")),
+            },
             AppEvent::Captcha(_) => {} // handled by main (needs async helper start)
         }
     }
 
     fn on_dispatch(&mut self, name: &str, data: &serde_json::Value) {
+        self.voice_dispatch(name, data);
         let changes = self.st.apply(name, data);
         for ch in changes {
             match ch {
@@ -775,6 +949,13 @@ impl App {
                 v.frame = (v.frame + 1) % v.decoded.frames.len();
                 v.last = Instant::now();
             }
+        for n in self.engine.shared.take_notes() {
+            self.error(n);
+        }
+        if self.demo && self.voice.is_some() && self.tick % 40 < 14 {
+            // demo: Bob "talks" now and then so the speaking indicators can be seen
+            self.engine.shared.mark_speaking("4");
+        }
         let wanted: Vec<String> = self.wanted_media.borrow_mut().drain(..).collect();
         for url in wanted {
             if self.media.begin(&url)
@@ -1168,7 +1349,7 @@ impl App {
         match self.media.get(&md.fetch_url) {
             Some(d) => {
                 let playing = self.cfg.gif_autoplay;
-                self.overlay = Overlay::Viewer(Viewer { media: md, decoded: d, frame: 0, playing, last: Instant::now() });
+                self.overlay = Overlay::Viewer(Viewer { media: md, decoded: d, frame: 0, playing, last: Instant::now(), zoom: 1.0, pan: (0.0, 0.0) });
             }
             None => {
                 if let Some(e) = self.media.error(&md.fetch_url).map(String::from) {
@@ -1277,12 +1458,6 @@ impl App {
                 }
             }
             Action::JumpTo(c, m) => self.jump_to(&c, m.as_deref()),
-            Action::JoinVoice(c) => {
-                if let Some(ch) = self.st.channel(&c).cloned() {
-                    self.join_voice(&ch);
-                }
-            }
-            Action::Voice(what) => self.voice_action(what),
             Action::SwitchAccount(uid) => {
                 if let Some(acc) = self.accounts.switch(&uid) {
                     self.notify(format!("switching to {}", acc.handle()));
@@ -1323,6 +1498,32 @@ impl App {
                 self.reset();
                 self.show_login("log in to another account — saved accounts are listed above");
             }
+            Action::OpenDm(uid) => {
+                let existing = self.st.dms.iter().find(|c| !c.is_group_dm() && c.recipients.iter().any(|r| r.id == uid)).cloned();
+                match existing {
+                    Some(c) => {
+                        self.select_guild(DM_GUILD, false);
+                        self.open_channel(&c);
+                        self.focus = Focus::Input;
+                    }
+                    None => {
+                        if let Some(n) = &self.net {
+                            n.open_dm(uid);
+                        }
+                    }
+                }
+            }
+            Action::Mention(uid) => {
+                self.input.insert_str(&format!("<@{uid}> "));
+                self.focus = Focus::Input;
+            }
+            Action::CopyText(t) => {
+                let tool = captcha::copy_text(&t, &self.env);
+                self.notify(match tool {
+                    Some(tool) => format!("copied {t} ({tool})"),
+                    None => format!("no clipboard tool — {t}"),
+                });
+            }
             Action::Logout => self.command("logout"),
             Action::ConfirmLogout => {
                 if self.demo {
@@ -1356,17 +1557,138 @@ impl App {
     }
 
     // ------------------------------------------------------------------ voice
+    /// Can this session really talk (feature built in, real network)?
+    fn audio_capable(&self) -> bool {
+        voice::audio_built() && !self.demo
+    }
+
     pub fn join_voice(&mut self, c: &Channel) {
         if self.voice.as_ref().is_some_and(|v| v.channel_id == c.id) {
             self.notify(format!("already in {}", c.label()));
             return;
         }
-        let session = VoiceSession::new(&c.guild(), &c.id, &c.label(), self.cfg.voice_activation == "ptt");
-        if let Some(n) = &self.net {
-            n.gateway(GwCommand::VoiceState { guild: Some(session.guild_id.clone()), channel: Some(c.id.clone()), mute: session.self_mute, deaf: session.self_deaf });
+        self.leave_voice_quietly();
+        let mut session = VoiceSession::new(&c.guild(), &c.id, &c.label(), self.cfg.voice_activation == "ptt", self.audio_capable());
+        if self.demo {
+            session.self_mute = false;
+            session.self_deaf = false;
+            session.link = Link::Monitoring("demo — no network, speaking indicators are simulated".into());
         }
-        self.notify(format!("joined {} — {}", c.label(), voice::audio_status()));
+        self.sync_voice_flags(&session);
+        // DMs/group calls: the voice server is keyed by the channel id
+        let guild = (session.guild_id != DM_GUILD).then(|| session.guild_id.clone());
+        if let Some(n) = &self.net {
+            n.gateway(GwCommand::VoiceState { guild, channel: Some(c.id.clone()), mute: session.self_mute, deaf: session.self_deaf });
+        }
+        self.notify(if self.demo { format!("joined {} (demo: no audio, speaking is simulated)", c.label()) } else { format!("joining {} …", c.label()) });
         self.voice = Some(session);
+    }
+
+    fn sync_voice_flags(&self, v: &VoiceSession) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let sh = &self.engine.shared;
+        sh.muted.store(v.self_mute, Relaxed);
+        sh.deafened.store(v.self_deaf, Relaxed);
+        sh.ptt.store(v.ptt, Relaxed);
+    }
+
+    /// Leave without notices (account switch, reconnect, quit).
+    pub fn leave_voice_quietly(&mut self) {
+        self.engine.hang_up();
+        if let Some(v) = self.voice.take()
+            && let Some(n) = &self.net {
+                let guild = (v.guild_id != DM_GUILD).then_some(v.guild_id);
+                n.gateway(GwCommand::VoiceState { guild, channel: None, mute: false, deaf: false });
+            }
+    }
+
+    /// VOICE_STATE_UPDATE (ours → session id) and VOICE_SERVER_UPDATE (token + endpoint).
+    fn voice_dispatch(&mut self, name: &str, d: &serde_json::Value) {
+        let me = self.st.me_id();
+        let s = |k: &str| d.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_string();
+        let Some(v) = self.voice.as_mut() else { return };
+        match name {
+            "VOICE_STATE_UPDATE" if s("user_id") == me => {
+                if d.get("channel_id").is_some_and(|c| c.is_null()) && v.link != Link::Joining {
+                    // kicked / moved out by someone else
+                    self.engine.hang_up();
+                    self.voice = None;
+                    self.notify("you left the voice channel");
+                    return;
+                }
+                if !s("session_id").is_empty() {
+                    v.session_id = Some(s("session_id"));
+                }
+            }
+            "VOICE_SERVER_UPDATE" => {
+                let key = if s("guild_id").is_empty() { s("channel_id") } else { s("guild_id") };
+                if key == v.guild_id || key == v.channel_id || v.guild_id == DM_GUILD {
+                    if s("endpoint").is_empty() {
+                        v.link = Link::Connecting; // server reallocating; another update follows
+                        return;
+                    }
+                    v.server = Some((s("token"), s("endpoint")));
+                }
+            }
+            _ => return,
+        }
+        if matches!(v.link, Link::Joining | Link::Connecting)
+            && let Some(mut info) = v.ready_info(&me) {
+                if info.guild_id == DM_GUILD {
+                    info.guild_id = info.channel_id.clone();
+                }
+                v.link = Link::Connecting;
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<VoiceEvent>();
+                let app_tx = self.tx.clone();
+                tokio::spawn(async move {
+                    while let Some(e) = rx.recv().await {
+                        if app_tx.send(AppEvent::Voice(e)).is_err() {
+                            break;
+                        }
+                    }
+                });
+                let (i, o) = (self.cfg.voice_input.clone(), self.cfg.voice_output.clone());
+                if let Err(e) = self.engine.connect(info, &i, &o, tx) {
+                    self.voice_fallback(&e);
+                }
+            }
+    }
+
+    /// Audio failed: stay in the channel, muted + deafened, and say why.
+    fn voice_fallback(&mut self, why: &str) {
+        self.engine.hang_up();
+        let Some(v) = self.voice.as_mut() else { return };
+        v.link = Link::Monitoring(why.to_string());
+        v.self_mute = true;
+        v.self_deaf = true;
+        let (g, c) = (v.guild_id.clone(), v.channel_id.clone());
+        let v2 = v.clone();
+        self.sync_voice_flags(&v2);
+        if let Some(n) = &self.net {
+            n.gateway(GwCommand::VoiceState { guild: (g != DM_GUILD).then_some(g), channel: Some(c), mute: true, deaf: true });
+        }
+        self.error(format!("voice: {why} — staying in monitoring mode"));
+    }
+
+    fn on_voice_event(&mut self, ev: VoiceEvent) {
+        match ev {
+            VoiceEvent::Connected => {
+                if let Some(v) = self.voice.as_mut() {
+                    v.link = Link::Connected;
+                    let name = v.channel_name.clone();
+                    self.notify(format!("🔊 connected to {name} — M mic · D sound · {}", if self.cfg.voice_activation == "ptt" { "hold T to talk" } else { "voice activity" }));
+                }
+            }
+            VoiceEvent::Info(t) => self.notify(t),
+            VoiceEvent::Failed(e) => self.voice_fallback(&e),
+            VoiceEvent::Disconnected(why) => {
+                if let Some(v) = self.voice.as_mut()
+                    && v.link == Link::Connected && why != "left" {
+                        v.link = Link::Connecting;
+                        self.notify(format!("voice connection dropped ({why}) — reconnecting…"));
+                    }
+            }
+        }
     }
 
     pub fn voice_action(&mut self, what: &str) {
@@ -1380,54 +1702,69 @@ impl App {
             "ptt" => {
                 v.ptt = !v.ptt;
                 let mode = if v.ptt { "ptt" } else { "voice" };
+                let v2 = v.clone();
+                self.sync_voice_flags(&v2);
                 self.cfg.voice_activation = mode.into();
                 self.persist("voice", "activation", mode.into());
+                self.notify(if mode == "ptt" { "push-to-talk: hold T (Ctrl+Space while typing)" } else { "voice activity: the mic opens when you speak" });
                 return;
             }
             "leave" => {
-                let g = v.guild_id.clone();
-                self.voice = None;
-                if let Some(n) = &self.net {
-                    n.gateway(GwCommand::VoiceState { guild: Some(g), channel: None, mute: false, deaf: false });
-                }
-                self.notify("left the voice channel");
+                let name = v.channel_name.clone();
+                self.leave_voice_quietly();
+                self.notify(format!("left {name}"));
                 return;
             }
             _ => return,
         }
-        let (g, c, m, d) = (v.guild_id.clone(), v.channel_id.clone(), v.self_mute, v.self_deaf);
-        if !m {
-            self.notify("others now see you unmuted, but no audio is sent in monitoring mode");
+        let v2 = v.clone();
+        self.sync_voice_flags(&v2);
+        let (g, c, m, d) = (v2.guild_id.clone(), v2.channel_id.clone(), v2.self_mute, v2.self_deaf);
+        if !m && matches!(v2.link, Link::Monitoring(_)) && !self.demo {
+            self.notify("others see you unmuted, but this session sends no audio (monitoring mode)");
         }
         if let Some(n) = &self.net {
-            n.gateway(GwCommand::VoiceState { guild: Some(g), channel: Some(c), mute: m, deaf: d });
+            n.gateway(GwCommand::VoiceState { guild: (g != DM_GUILD).then_some(g), channel: Some(c), mute: m, deaf: d });
+        }
+    }
+
+    /// Push-to-talk key went down / up.
+    pub fn ptt(&mut self, down: bool) {
+        if self.voice.is_none() {
+            return;
+        }
+        if down {
+            self.engine.shared.ptt_down(self.key_release);
+        } else {
+            self.engine.shared.ptt_up();
         }
     }
 
     pub fn voice_menu(&mut self) {
-        if let Some(v) = &self.voice {
-            let title = format!("Voice: {} — {}", v.channel_name, voice::audio_status());
-            let items = vec![
-                ("🎙 Microphone on/off [M]".into(), Action::Voice("mute")),
-                ("🔇 Sound on/off [D]".into(), Action::Voice("deaf")),
-                ("⇄ Voice activity / push-to-talk [P]".into(), Action::Voice("ptt")),
-                ("⎋ Leave voice [L]".into(), Action::Voice("leave")),
-            ];
-            self.overlay = Overlay::Menu(Menu { title, items, sel: 0 });
-            return;
-        }
-        let mut items = vec![];
+        self.request_devices();
+        self.overlay = Overlay::Voice(0);
+    }
+
+    /// Voice channels across all servers (for the voice panel).
+    pub fn voice_channels(&self) -> Vec<Channel> {
+        let mut out = vec![];
         for g in self.guild_ids() {
-            for c in self.st.visible_channels(&g).into_iter().filter(|c| c.is_voice()) {
-                let n = self.st.roster.in_channel(&c.id).len();
-                items.push((format!("♪ {} · {}{}", c.label(), self.guild_name(&g), if n > 0 { format!("  ({n})") } else { String::new() }), Action::JoinVoice(c.id.clone())));
-            }
+            out.extend(self.st.visible_channels(&g).into_iter().filter(|c| c.is_voice()));
         }
-        if items.is_empty() {
-            self.notify("no voice channels");
+        out
+    }
+
+    /// Ask the OS for audio devices in the background (CoreAudio/ALSA can be slow).
+    pub fn request_devices(&mut self) {
+        if self.audio_devices.is_some() || !voice::audio_built() {
             return;
         }
-        self.overlay = Overlay::Menu(Menu { title: "Join a voice channel".into(), items, sel: 0 });
+        self.audio_devices = Some((vec![], vec![]));
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let (i, o) = voice::list_devices();
+            let _ = tx.send(AppEvent::Devices(i, o));
+        });
     }
 
     fn set_presence(&mut self, s: &str) {
@@ -1443,6 +1780,10 @@ impl App {
     }
 
     // ------------------------------------------------------------------ settings
+    pub const TAB_COLOURS: usize = 1;
+    pub const TAB_AVATAR: usize = 2;
+    pub const TAB_VOICE: usize = 4;
+
     pub fn settings_tabs() -> Vec<(&'static str, Vec<SettingItem>)> {
         use SettingKind::*;
         vec![
@@ -1451,8 +1792,25 @@ impl App {
                 SettingItem { key: "font", label: "Font style", kind: Choice(vec![("Default", "default"), ("Bold Headers", "bold-headers"), ("Nerd Icons", "nerd-icons"), ("Retro ASCII", "retro-ascii")]) },
                 SettingItem { key: "density", label: "Message density", kind: Choice(vec![("Normal", "normal"), ("Compact", "compact")]) },
             ]),
+            ("Colours", vec![
+                SettingItem { key: "theme", label: "Base theme", kind: Choice(vec![("Black", "black"), ("Blue", "blue"), ("Green", "green")]) },
+                SettingItem { key: "accent", label: "Accent colour", kind: Colour("theme") },
+                SettingItem { key: "accent_hex", label: "Custom accent #RRGGBB", kind: Text },
+                SettingItem { key: "border", label: "Panel borders", kind: Colour("theme") },
+                SettingItem { key: "border_hex", label: "Custom border #RRGGBB", kind: Text },
+                SettingItem { key: "nicks", label: "Nicknames", kind: Choice(vec![("Rainbow (per user)", "rainbow"), ("Accent", "accent"), ("Plain", "mono")]) },
+                SettingItem { key: "colours_reset", label: "Reset colours to the theme", kind: Button },
+            ]),
+            ("Avatar", vec![
+                SettingItem { key: "avatar_pick", label: "Choose an image from disk…", kind: Button },
+                SettingItem { key: "avatar_upload", label: "Upload it as my Discord avatar", kind: Button },
+                SettingItem { key: "avatar_style", label: "Show it as", kind: Choice(vec![("Photo", "photo"), ("Pixel art", "pixel"), ("ASCII", "ascii"), ("Initials", "initials")]) },
+                SettingItem { key: "avatar_frame", label: "Frame colour", kind: Colour("accent") },
+                SettingItem { key: "avatar_frame_hex", label: "Custom frame #RRGGBB", kind: Text },
+                SettingItem { key: "avatar_clear", label: "Forget the local image", kind: Button },
+            ]),
             ("Chat & media", vec![
-                SettingItem { key: "images", label: "Images in chat", kind: Choice(vec![("Auto (colour)", "auto"), ("ASCII", "ascii"), ("Hide", "hide")]) },
+                SettingItem { key: "images", label: "Images in chat", kind: Choice(vec![("Auto (real pixels when possible)", "auto"), ("Colour blocks", "blocks"), ("ASCII", "ascii"), ("Hide", "hide")]) },
                 SettingItem { key: "gif_autoplay", label: "Play GIFs automatically", kind: Toggle },
                 SettingItem { key: "load_media", label: "Load images from Discord's media CDN", kind: Toggle },
                 SettingItem { key: "default_encryption", label: "Encrypt my messages by default", kind: Choice(vec![("Off", "off"), ("ROT13", "rot13"), ("XOR", "xor"), ("Base64", "base64")]) },
@@ -1460,12 +1818,15 @@ impl App {
                 SettingItem { key: "bell", label: "Terminal bell on mentions", kind: Toggle },
                 SettingItem { key: "notify_level", label: "Notify about", kind: Choice(vec![("All messages", "all"), ("Mentions & DMs", "mentions"), ("Nothing", "off")]) },
             ]),
-            ("Voice & audio", vec![
+            ("Voice", vec![
                 SettingItem { key: "voice_status", label: "Audio", kind: Info },
-                SettingItem { key: "voice_input", label: "Microphone", kind: Choice(vec![("System default", "default")]) },
-                SettingItem { key: "voice_output", label: "Output", kind: Choice(vec![("System default", "default")]) },
-                SettingItem { key: "voice_volume", label: "Volume", kind: Choice(vec![("50%", "50"), ("75%", "75"), ("100%", "100"), ("150%", "150"), ("200%", "200")]) },
-                SettingItem { key: "voice_activation", label: "Activation", kind: Choice(vec![("Voice activity", "voice"), ("Push-to-talk", "ptt")]) },
+                SettingItem { key: "voice_input", label: "Microphone", kind: Device(true) },
+                SettingItem { key: "voice_output", label: "Speakers / headphones", kind: Device(false) },
+                SettingItem { key: "mic_test", label: "Test the microphone", kind: Toggle },
+                SettingItem { key: "mic_level", label: "Input level", kind: Meter },
+                SettingItem { key: "voice_activation", label: "Talk with", kind: Choice(vec![("Voice activity", "voice"), ("Push-to-talk (hold T)", "ptt")]) },
+                SettingItem { key: "voice_sensitivity", label: "Voice activity sensitivity", kind: Choice(vec![("Low", "low"), ("Medium", "medium"), ("High", "high")]) },
+                SettingItem { key: "voice_volume", label: "Volume of others", kind: Choice(vec![("50%", "50"), ("75%", "75"), ("100%", "100"), ("150%", "150"), ("200%", "200")]) },
             ]),
             ("Network & privacy", vec![
                 SettingItem { key: "api_base_url", label: "API_BASE_URL (used from the next connect)", kind: Text },
@@ -1478,10 +1839,21 @@ impl App {
 
     pub fn setting_value(&self, key: &str) -> String {
         let c = &self.cfg;
+        let hex = |v: &str| if v.starts_with('#') { v.to_string() } else { String::new() };
         match key {
             "theme" => c.theme.clone(),
             "font" => c.font_style.clone(),
             "density" => c.density.clone(),
+            "accent" => c.accent_color.clone(),
+            "accent_hex" => hex(&c.accent_color),
+            "border" => c.border_color.clone(),
+            "border_hex" => hex(&c.border_color),
+            "nicks" => c.nick_colors.clone(),
+            "avatar_style" => c.avatar_style.clone(),
+            "avatar_frame" => c.avatar_frame.clone(),
+            "avatar_frame_hex" => hex(&c.avatar_frame),
+            "avatar_pick" => if c.avatar_path.is_empty() { "none — using your Discord avatar / pixel art".into() } else { c.avatar_path.clone() },
+            "avatar_upload" => if c.avatar_path.is_empty() { "choose an image first".into() } else { "PATCH /users/@me (may ask for a CAPTCHA)".into() },
             "images" => c.images.clone(),
             "gif_autoplay" => c.gif_autoplay.to_string(),
             "load_media" => c.load_media.to_string(),
@@ -1489,11 +1861,13 @@ impl App {
             "default_xor_key" => if c.default_xor_key.is_empty() { String::new() } else { crypto::mask_key(&c.default_xor_key) },
             "bell" => c.bell.to_string(),
             "notify_level" => c.notify_level.clone(),
-            "voice_status" => voice::audio_status().into(),
+            "voice_status" => voice::audio_status(),
             "voice_input" => c.voice_input.clone(),
             "voice_output" => c.voice_output.clone(),
+            "mic_test" => self.engine.testing().to_string(),
             "voice_volume" => c.voice_volume.to_string(),
             "voice_activation" => c.voice_activation.clone(),
+            "voice_sensitivity" => c.voice_sensitivity.clone(),
             "api_base_url" => c.api_base_url.clone(),
             "auto_open_captcha_browser" => c.auto_open_captcha_browser.to_string(),
             "strict_api_only" => c.strict_api_only.to_string(),
@@ -1503,7 +1877,117 @@ impl App {
     }
 
     pub fn open_settings(&mut self) {
-        self.overlay = Overlay::Settings(Settings { tab: 0, item: 0, editing: None });
+        self.open_settings_at(0);
+    }
+    pub fn open_settings_at(&mut self, tab: usize) {
+        if tab == Self::TAB_VOICE {
+            self.request_devices();
+        }
+        self.overlay = Overlay::Settings(Settings { tab, item: 0, editing: None });
+    }
+
+    /// Top-bar tab → screen.
+    pub fn open_tab(&mut self, i: usize) {
+        self.bar_sel = i.min(TABS.len() - 1);
+        match self.bar_sel {
+            0 => {
+                self.overlay = Overlay::None;
+                self.focus = Focus::Input;
+            }
+            1 => self.voice_menu(),
+            2 => self.overlay = Overlay::Accounts(self.active_account_index()),
+            3 => self.open_settings_at(0),
+            4 => self.open_settings_at(Self::TAB_COLOURS),
+            5 => self.open_settings_at(Self::TAB_AVATAR),
+            _ => self.overlay = Overlay::Help,
+        }
+    }
+
+    /// Which top-bar tab the current screen belongs to.
+    pub fn active_tab(&self) -> usize {
+        match &self.overlay {
+            Overlay::Voice(_) => 1,
+            Overlay::Accounts(_) => 2,
+            Overlay::Settings(s) if s.tab == Self::TAB_COLOURS => 4,
+            Overlay::Settings(s) if s.tab == Self::TAB_AVATAR => 5,
+            Overlay::Settings(_) => 3,
+            Overlay::Help => 6,
+            _ => 0,
+        }
+    }
+
+    fn set_colour(&mut self, field: &str, value: &str) -> Result<(), String> {
+        let v = value.trim().to_ascii_lowercase();
+        let v = if v.len() == 6 && v.chars().all(|c| c.is_ascii_hexdigit()) { format!("#{v}") } else { v };
+        let special = matches!((field, v.as_str()), ("accent", "theme") | ("border", "theme") | ("border", "accent") | ("frame", "accent"));
+        if !special && theme::parse_color(&v).is_none() {
+            return Err(format!("{value:?} isn't a colour — use #RRGGBB or one of: {}", theme::ACCENT_NAMES.join(", ")));
+        }
+        match field {
+            "accent" => {
+                self.cfg.accent_color = v.clone();
+                self.persist("colors", "accent", v.into());
+            }
+            "border" => {
+                self.cfg.border_color = v.clone();
+                self.persist("colors", "border", v.into());
+            }
+            _ => {
+                self.cfg.avatar_frame = v.clone();
+                self.persist("avatar", "frame", v.into());
+            }
+        }
+        self.render_cache.borrow_mut().clear();
+        Ok(())
+    }
+
+    pub fn pick_avatar(&mut self) {
+        let dir = dirs::picture_dir().filter(|d| d.is_dir()).or_else(dirs::home_dir).unwrap_or_else(|| PathBuf::from("."));
+        let entries = list_dir(&dir);
+        self.overlay = Overlay::Files(FilePicker { purpose: PickFor::Avatar, dir, entries, sel: 0, path: LineEdit::default(), typing: false, error: String::new() });
+    }
+
+    pub fn set_avatar_path(&mut self, p: &Path) {
+        let path = p.display().to_string();
+        self.cfg.avatar_path = path.clone();
+        self.media.clear_errors();
+        self.gfx.borrow_mut().clear();
+        self.persist("avatar", "path", path.into());
+        self.notify("avatar set — shown in the top bar and on your profile card · Settings → Avatar → Upload sends it to Discord");
+        self.overlay = Overlay::Settings(Settings { tab: Self::TAB_AVATAR, item: 1, editing: None });
+    }
+
+    fn run_button(&mut self, key: &str) -> Result<(), String> {
+        match key {
+            "colours_reset" => {
+                self.set_colour("accent", "theme")?;
+                self.set_colour("border", "theme")?;
+                self.cfg.nick_colors = "rainbow".into();
+                self.persist("colors", "nicks", "rainbow".into());
+                self.notify("colours reset to the theme");
+            }
+            "avatar_pick" => self.pick_avatar(),
+            "avatar_upload" => {
+                if self.cfg.avatar_path.is_empty() {
+                    return Err("choose an image first (the line above)".into());
+                }
+                match &self.net {
+                    Some(n) => {
+                        n.set_avatar(PathBuf::from(&self.cfg.avatar_path));
+                        self.notify("uploading avatar…");
+                    }
+                    None => return Err("not connected".into()),
+                }
+            }
+            "avatar_clear" => {
+                self.cfg.avatar_path.clear();
+                self.gfx.borrow_mut().clear();
+                self.persist("avatar", "path", "".into());
+                self.notify("local avatar image forgotten");
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     pub fn set_theme(&mut self, name: &str) {
@@ -1533,11 +2017,36 @@ impl App {
     pub fn apply_setting(&mut self, key: &str, value: &str) -> Result<(), String> {
         let b = value == "true";
         match key {
+            "accent" | "accent_hex" => self.set_colour("accent", if value.is_empty() { "theme" } else { value })?,
+            "border" | "border_hex" => self.set_colour("border", if value.is_empty() { "theme" } else { value })?,
+            "avatar_frame" | "avatar_frame_hex" => self.set_colour("frame", if value.is_empty() { "accent" } else { value })?,
+            "nicks" => {
+                self.cfg.nick_colors = value.into();
+                self.render_cache.borrow_mut().clear();
+                self.persist("colors", "nicks", value.into());
+            }
+            "avatar_style" => {
+                self.cfg.avatar_style = value.into();
+                self.persist("avatar", "style", value.into());
+            }
+            "mic_test" => {
+                let input = self.cfg.voice_input.clone();
+                self.engine.mic_test(b, &input)?;
+                if b {
+                    self.notify("speak — the level meter below should move");
+                }
+            }
+            "voice_sensitivity" => {
+                self.cfg.voice_sensitivity = value.into();
+                self.engine.shared.set_threshold(voice::shared::threshold_for(value));
+                self.persist("voice", "sensitivity", value.into());
+            }
             "theme" => self.set_theme(value),
             "font" => self.set_font(value),
             "density" | "images" => {
                 if key == "density" { self.cfg.density = value.into() } else { self.cfg.images = value.into() }
                 self.render_cache.borrow_mut().clear();
+                self.gfx.borrow_mut().clear();
                 self.persist("ui", key, value.into());
             }
             "gif_autoplay" => {
@@ -1580,13 +2089,19 @@ impl App {
             "voice_input" | "voice_output" | "voice_activation" => {
                 let field = key.trim_start_matches("voice_");
                 match key {
-                    "voice_input" => self.cfg.voice_input = value.into(),
+                    "voice_input" => {
+                        self.cfg.voice_input = value.into();
+                        if self.engine.testing() {
+                            let _ = self.engine.mic_test(true, value);
+                        }
+                    }
                     "voice_output" => self.cfg.voice_output = value.into(),
                     _ => {
                         self.cfg.voice_activation = value.into();
                         if let Some(v) = self.voice.as_mut() {
                             v.ptt = value == "ptt";
                         }
+                        self.engine.shared.ptt.store(value == "ptt", std::sync::atomic::Ordering::Relaxed);
                     }
                 }
                 self.persist("voice", field, value.into());
@@ -1594,6 +2109,7 @@ impl App {
             "voice_volume" => {
                 let v: u16 = value.parse().map_err(|_| "bad volume".to_string())?;
                 self.cfg.voice_volume = v;
+                self.engine.shared.set_volume(v);
                 self.persist("voice", "volume", (v as i64).into());
             }
             "api_base_url" => {
@@ -1654,12 +2170,37 @@ impl App {
         }
     }
 
+    /// Every key event, including releases (when the terminal reports them).
+    pub fn on_key_event(&mut self, k: KeyEvent) {
+        let ptt_key = (k.code == KeyCode::Char('t') && self.focus != Focus::Input && matches!(self.overlay, Overlay::None | Overlay::Voice(_)))
+            || (k.code == KeyCode::Char(' ') && k.modifiers.contains(KeyModifiers::CONTROL));
+        match k.kind {
+            KeyEventKind::Release => {
+                if ptt_key {
+                    self.ptt(false);
+                }
+            }
+            KeyEventKind::Repeat if ptt_key => self.ptt(true),
+            _ => self.on_key(k),
+        }
+    }
+
     pub fn on_key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
         if ctrl && matches!(k.code, KeyCode::Char('c') | KeyCode::Char('q')) {
             self.quit = true;
             return;
         }
+        if ctrl && k.code == KeyCode::Char(' ') && self.login.is_none() {
+            return self.ptt(true);
+        }
+        // Alt+1…7 opens a top-bar tab from anywhere (except the CAPTCHA dialog / login)
+        if alt
+            && let KeyCode::Char(c @ '1'..='7') = k.code
+            && self.login.is_none() && !matches!(self.overlay, Overlay::Captcha(_)) {
+                return self.open_tab(c as usize - '1' as usize);
+            }
         if !matches!(self.overlay, Overlay::None) {
             self.overlay_key(k);
             return;
@@ -1677,14 +2218,25 @@ impl App {
             KeyCode::F(7) => return self.open_settings(),
             KeyCode::F(12) => return self.overlay = Overlay::Accounts(self.active_account_index()),
             KeyCode::Tab => {
-                self.focus = match self.focus { Focus::Guilds => Focus::Channels, Focus::Channels => Focus::Messages, Focus::Messages => Focus::Input, Focus::Input => Focus::Guilds };
+                self.focus = match self.focus { Focus::Bar => Focus::Guilds, Focus::Guilds => Focus::Channels, Focus::Channels => Focus::Messages, Focus::Messages => Focus::Input, Focus::Input => Focus::Bar };
                 return;
             }
             KeyCode::BackTab => {
-                self.focus = match self.focus { Focus::Guilds => Focus::Input, Focus::Channels => Focus::Guilds, Focus::Messages => Focus::Channels, Focus::Input => Focus::Messages };
+                self.focus = match self.focus { Focus::Bar => Focus::Input, Focus::Guilds => Focus::Bar, Focus::Channels => Focus::Guilds, Focus::Messages => Focus::Channels, Focus::Input => Focus::Messages };
                 return;
             }
             _ => {}
+        }
+        if self.focus == Focus::Bar {
+            match k.code {
+                KeyCode::Left => self.bar_sel = (self.bar_sel + TABS.len() - 1) % TABS.len(),
+                KeyCode::Right => self.bar_sel = (self.bar_sel + 1) % TABS.len(),
+                KeyCode::Enter | KeyCode::Char(' ') => self.open_tab(self.bar_sel),
+                KeyCode::Down | KeyCode::Esc => self.focus = Focus::Guilds,
+                KeyCode::Char(c @ '1'..='7') => self.open_tab(c as usize - '1' as usize),
+                _ => {}
+            }
+            return;
         }
         if ctrl && k.code == KeyCode::Char('u') && self.focus != Focus::Input {
             self.show_members = !self.show_members;
@@ -1722,6 +2274,9 @@ impl App {
                     return;
                 }
                 match c {
+                    '1'..='7' => return self.open_tab(c as usize - '1' as usize),
+                    't' => return self.ptt(true),
+                    'c' if self.focus != Focus::Messages => return self.open_tab(4),
                     's' => return self.open_settings(),
                     'a' => return self.overlay = Overlay::Accounts(self.active_account_index()),
                     'v' => return self.voice_menu(),
@@ -1828,8 +2383,242 @@ impl App {
                     _ => {}
                 }
             }
-            Focus::Input => {}
+            Focus::Input | Focus::Bar => {}
         }
+    }
+
+    // ------------------------------------------------------------------ mouse
+    /// What's under (x, y) in the last frame; the topmost region wins.
+    pub fn hit_at(&self, x: u16, y: u16) -> Option<Hit> {
+        let inside = |r: &Rect| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
+        self.hits.borrow().iter().rev().find(|(r, _)| inside(r)).map(|(_, h)| h.clone())
+    }
+
+    fn pane_at(&self, x: u16, y: u16) -> Option<Pane> {
+        let inside = |r: &Rect| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
+        self.hits.borrow().iter().rev().find_map(|(r, h)| match h {
+            Hit::Pane(p) if inside(r) => Some(*p),
+            _ => None,
+        })
+    }
+
+    pub fn on_mouse(&mut self, m: MouseEvent) {
+        match m.kind {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let up = m.kind == MouseEventKind::ScrollUp;
+                if !matches!(self.overlay, Overlay::None) {
+                    return self.overlay_scroll(up);
+                }
+                match self.pane_at(m.column, m.row) {
+                    Some(Pane::Guilds) => {
+                        let n = self.guild_ids().len();
+                        self.guild_sel = if up { self.guild_sel.saturating_sub(1) } else { (self.guild_sel + 1).min(n.saturating_sub(1)) };
+                        self.focus = Focus::Guilds;
+                    }
+                    Some(Pane::Channels) => {
+                        self.focus = Focus::Channels;
+                        self.on_key(KeyEvent::from(if up { KeyCode::Up } else { KeyCode::Down }));
+                    }
+                    Some(Pane::Members) => {
+                        self.members_scroll = if up { self.members_scroll.saturating_sub(3) } else { self.members_scroll + 3 };
+                    }
+                    _ => self.scroll_chat(up, 3),
+                }
+            }
+            MouseEventKind::Down(btn) => {
+                let Some(hit) = self.hit_at(m.column, m.row) else { return };
+                if btn == MouseButton::Right {
+                    if let Hit::Message(i) | Hit::Media(i, _) = hit
+                        && let Some(msg) = self.messages().get(i).cloned() {
+                            self.msg_sel = Some(i);
+                            self.focus = Focus::Messages;
+                            self.message_menu(msg);
+                        }
+                    return;
+                }
+                if btn == MouseButton::Left {
+                    self.click(hit);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn scroll_chat(&mut self, up: bool, n: usize) {
+        let len = self.messages().len();
+        if len == 0 {
+            return;
+        }
+        self.focus = Focus::Messages;
+        match (up, self.msg_sel) {
+            (true, Some(0)) => self.load_older(),
+            (true, Some(i)) => self.msg_sel = Some(i.saturating_sub(n)),
+            (true, None) => self.msg_sel = Some(len.saturating_sub(1 + n)),
+            (false, Some(i)) if i + n >= len => self.msg_sel = None,
+            (false, Some(i)) => self.msg_sel = Some(i + n),
+            (false, None) => {}
+        }
+    }
+
+    fn overlay_scroll(&mut self, up: bool) {
+        let key = KeyEvent::from(if up { KeyCode::Up } else { KeyCode::Down });
+        match &mut self.overlay {
+            Overlay::Viewer(v) => {
+                v.zoom = if up { (v.zoom * 1.25).min(8.0) } else { (v.zoom / 1.25).max(1.0) };
+                if v.zoom <= 1.0 {
+                    v.pan = (0.0, 0.0);
+                }
+            }
+            Overlay::Help | Overlay::Captcha(_) | Overlay::Prompt(_) | Overlay::None => {}
+            Overlay::Settings(s) if s.editing.is_some() => {}
+            _ => self.overlay_key(key),
+        }
+    }
+
+    /// A left click on something.
+    pub fn click(&mut self, hit: Hit) {
+        match hit {
+            Hit::Tab(i) => self.open_tab(i),
+            Hit::AccountChip => self.open_tab(2),
+            Hit::Backdrop => {
+                if !matches!(self.overlay, Overlay::Captcha(_)) {
+                    self.overlay = Overlay::None;
+                }
+            }
+            Hit::Pane(Pane::Overlay) | Hit::Pane(_) => {}
+            Hit::Guild(i) => {
+                if let Some(g) = self.guild_ids().get(i).cloned() {
+                    self.guild_sel = i;
+                    self.select_guild(&g, true);
+                    self.focus = Focus::Channels;
+                }
+            }
+            Hit::Channel(i) => {
+                if let Some(c) = self.chan_list.get(i).cloned() {
+                    self.chan_sel = i;
+                    self.focus = Focus::Channels;
+                    let text = c.is_text();
+                    self.open_channel(&c);
+                    if text {
+                        self.focus = Focus::Input;
+                    }
+                }
+            }
+            Hit::Message(i) => {
+                if self.msg_sel == Some(i) && self.focus == Focus::Messages {
+                    if let Some(m) = self.messages().get(i).cloned() {
+                        self.message_menu(m);
+                    }
+                } else {
+                    self.msg_sel = Some(i);
+                    self.focus = Focus::Messages;
+                }
+            }
+            Hit::Media(i, k) => {
+                if let Some(m) = self.messages().get(i).cloned() {
+                    self.msg_sel = Some(i);
+                    self.open_media(&m, k);
+                }
+            }
+            Hit::Member(id) => self.member_menu(&id),
+            Hit::Input => self.focus = Focus::Input,
+            Hit::Key(code) => self.on_key(KeyEvent::from(code)),
+            Hit::VoiceBtn(a) => self.voice_action(a),
+            Hit::Row(i) => self.click_row(i),
+            Hit::SettingsTab(t) => {
+                if let Overlay::Settings(s) = &mut self.overlay {
+                    s.tab = t;
+                    s.item = 0;
+                    s.editing = None;
+                }
+                if t == Self::TAB_VOICE {
+                    self.request_devices();
+                }
+            }
+            Hit::SettingItem(i) => {
+                let tab = match &mut self.overlay {
+                    Overlay::Settings(s) => {
+                        s.item = i;
+                        s.editing = None;
+                        s.tab
+                    }
+                    _ => return,
+                };
+                let tabs = Self::settings_tabs();
+                let Some(it) = tabs.get(tab).and_then(|t| t.1.get(i)) else { return };
+                if matches!(it.kind, SettingKind::Toggle | SettingKind::Button | SettingKind::Text) {
+                    self.overlay_key(KeyEvent::from(KeyCode::Enter));
+                }
+            }
+            Hit::SettingOpt(i, k) => {
+                let tab = match &mut self.overlay {
+                    Overlay::Settings(s) => {
+                        s.item = i;
+                        s.editing = None;
+                        s.tab
+                    }
+                    _ => return,
+                };
+                let tabs = Self::settings_tabs();
+                let Some(it) = tabs.get(tab).and_then(|t| t.1.get(i)) else { return };
+                let opts = it.kind.options(self.audio_devices.as_ref());
+                if let Some((_, v)) = opts.get(k)
+                    && let Err(e) = self.apply_setting(it.key, v) {
+                        self.error(e);
+                    }
+            }
+        }
+    }
+
+    /// Click on row `i` of the open dialog: select it; a second click (or a menu) activates it.
+    fn click_row(&mut self, i: usize) {
+        let enter = KeyEvent::from(KeyCode::Enter);
+        match &mut self.overlay {
+            Overlay::Menu(m) => {
+                m.sel = i.min(m.items.len().saturating_sub(1));
+                self.overlay_key(enter);
+            }
+            Overlay::Accounts(sel) => {
+                if *sel == i {
+                    self.overlay_key(enter);
+                } else {
+                    *sel = i;
+                }
+            }
+            Overlay::Voice(sel) => {
+                *sel = i;
+                self.overlay_key(enter);
+            }
+            Overlay::Files(f) => {
+                if f.sel == i {
+                    self.overlay_key(enter);
+                } else {
+                    f.sel = i;
+                }
+            }
+            Overlay::Gifs(g) => {
+                if g.sel == i {
+                    self.overlay_key(enter);
+                } else {
+                    g.sel = i;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Clicked a member: profile card with actions.
+    pub fn member_menu(&mut self, user_id: &str) {
+        let me = self.st.me_id();
+        let name = self.st.users.get(user_id).map(|u| format!("{} ({})", u.display(), u.handle())).unwrap_or_else(|| user_id.to_string());
+        let mut items: Vec<(String, Action)> = vec![];
+        if user_id != me {
+            items.push(("✉ Send a direct message".into(), Action::OpenDm(user_id.to_string())));
+            items.push(("@ Mention in the message box".into(), Action::Mention(user_id.to_string())));
+        }
+        items.push(("⧉ Copy user ID".into(), Action::CopyText(user_id.to_string())));
+        let status = self.st.status_of(user_id);
+        self.overlay = Overlay::Menu(Menu { title: format!("{name} · {status}"), items, sel: 0 });
     }
 
     fn input_key(&mut self, k: KeyEvent) {
@@ -1952,7 +2741,7 @@ impl App {
             return;
         }
         let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let mut f = FilePicker { dir: dir.clone(), entries: vec![], sel: 0, path: LineEdit::default(), typing: false, error: String::new() };
+        let mut f = FilePicker { purpose: PickFor::Send, dir: dir.clone(), entries: vec![], sel: 0, path: LineEdit::default(), typing: false, error: String::new() };
         f.entries = list_dir(&dir);
         self.overlay = Overlay::Files(f);
     }
@@ -1963,6 +2752,24 @@ impl App {
             return;
         }
         self.overlay = Overlay::Gifs(GifPicker { query: LineEdit::default(), results: vec![], sel: 0, status: "searching…".into(), dirty_at: Some(Instant::now() - Duration::from_secs(1)) });
+    }
+
+    /// Next (or previous, `dir` = -1) value of a toggle / choice-like setting.
+    pub fn next_setting_value(&self, it: &SettingItem, dir: isize) -> Option<String> {
+        let cur = self.setting_value(it.key);
+        match &it.kind {
+            SettingKind::Toggle => Some((cur != "true").to_string()),
+            SettingKind::Choice(_) | SettingKind::Colour(_) | SettingKind::Device(_) => {
+                let opts = it.kind.options(self.audio_devices.as_ref());
+                if opts.is_empty() {
+                    return None;
+                }
+                let n = opts.len() as isize;
+                let i = opts.iter().position(|(_, v)| *v == cur).map(|i| (i as isize + dir).rem_euclid(n)).unwrap_or(0);
+                Some(opts[i as usize].1.clone())
+            }
+            _ => None,
+        }
     }
 
     fn overlay_key(&mut self, k: KeyEvent) {
@@ -2061,26 +2868,36 @@ impl App {
                     KeyCode::Down => s.item = (s.item + 1).min(items.len() - 1),
                     KeyCode::Enter | KeyCode::Char(' ') => {
                         let it = &items[s.item];
-                        let cur = self.setting_value(it.key);
-                        let next = match &it.kind {
-                            SettingKind::Toggle => Some((cur != "true").to_string()),
-                            SettingKind::Choice(opts) => {
-                                let i = opts.iter().position(|(_, v)| *v == cur).map(|i| (i + 1) % opts.len()).unwrap_or(0);
-                                Some(opts[i].1.to_string())
+                        if it.kind == SettingKind::Button {
+                            let key = it.key;
+                            self.overlay = Overlay::Settings(s);
+                            if let Err(e) = self.run_button(key) {
+                                self.error(e);
                             }
-                            SettingKind::Text => {
-                                let start = if it.key == "default_xor_key" { String::new() } else { cur };
-                                s.editing = Some(LineEdit::new(&start));
-                                None
-                            }
-                            SettingKind::Info => None,
-                        };
+                            return;
+                        }
+                        let next = self.next_setting_value(it, 1);
+                        if it.kind == SettingKind::Text {
+                            let cur = self.setting_value(it.key);
+                            let start = if it.key == "default_xor_key" { String::new() } else { cur };
+                            s.editing = Some(LineEdit::new(&start));
+                        }
                         if let Some(v) = next
                             && let Err(e) = self.apply_setting(it.key, &v) {
                                 self.error(e);
                             }
                     }
+                    KeyCode::Backspace => {
+                        let it = &items[s.item];
+                        if let Some(v) = self.next_setting_value(it, -1)
+                            && let Err(e) = self.apply_setting(it.key, &v) {
+                                self.error(e);
+                            }
+                    }
                     _ => {}
+                }
+                if s.tab == Self::TAB_VOICE {
+                    self.request_devices();
                 }
                 self.overlay = Overlay::Settings(s);
             }
@@ -2129,10 +2946,31 @@ impl App {
                     v.playing = !v.playing;
                     self.overlay = Overlay::Viewer(v);
                 }
-                KeyCode::Left | KeyCode::Right => {
+                KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down if v.zoom > 1.0 => {
+                    let step = 0.25;
+                    match k.code {
+                        KeyCode::Left => v.pan.0 = (v.pan.0 - step).max(-1.0),
+                        KeyCode::Right => v.pan.0 = (v.pan.0 + step).min(1.0),
+                        KeyCode::Up => v.pan.1 = (v.pan.1 - step).max(-1.0),
+                        _ => v.pan.1 = (v.pan.1 + step).min(1.0),
+                    }
+                    self.overlay = Overlay::Viewer(v);
+                }
+                KeyCode::Left | KeyCode::Right | KeyCode::Char(',') | KeyCode::Char('.') => {
                     let n = v.decoded.frames.len();
                     v.playing = false;
-                    v.frame = if k.code == KeyCode::Left { (v.frame + n - 1) % n } else { (v.frame + 1) % n };
+                    v.frame = if matches!(k.code, KeyCode::Left | KeyCode::Char(',')) { (v.frame + n - 1) % n } else { (v.frame + 1) % n };
+                    self.overlay = Overlay::Viewer(v);
+                }
+                KeyCode::Char('+') | KeyCode::Char('=') | KeyCode::Char('-') | KeyCode::Char('0') => {
+                    v.zoom = match k.code {
+                        KeyCode::Char('-') => (v.zoom / 1.5).max(1.0),
+                        KeyCode::Char('0') => 1.0,
+                        _ => (v.zoom * 1.5).min(8.0),
+                    };
+                    if v.zoom <= 1.0 {
+                        v.pan = (0.0, 0.0);
+                    }
                     self.overlay = Overlay::Viewer(v);
                 }
                 KeyCode::Char('h') => {
@@ -2171,7 +3009,11 @@ impl App {
                                 f.sel = 0;
                                 f.typing = false;
                             } else if media::is_image_path(&p) && p.is_file() {
-                                self.send_files(vec![p]);
+                                if f.purpose == PickFor::Avatar {
+                                    self.set_avatar_path(&p);
+                                } else {
+                                    self.send_files(vec![p]);
+                                }
                                 return;
                             } else {
                                 f.error = format!("not an image (PNG/JPG/GIF/WebP): {}", p.display());
@@ -2205,7 +3047,11 @@ impl App {
                                 f.entries = list_dir(&f.dir);
                                 f.sel = 0;
                             } else {
-                                self.send_files(vec![p]);
+                                if f.purpose == PickFor::Avatar {
+                                    self.set_avatar_path(&p);
+                                } else {
+                                    self.send_files(vec![p]);
+                                }
                                 return;
                             }
                         }
@@ -2231,6 +3077,27 @@ impl App {
                     }
                 }
                 self.overlay = Overlay::Gifs(g);
+            }
+            Overlay::Voice(mut sel) => {
+                let n = self.voice_channels().len();
+                match k.code {
+                    KeyCode::Esc | KeyCode::Char('q') => return,
+                    KeyCode::Up => sel = sel.saturating_sub(1),
+                    KeyCode::Down => sel = (sel + 1).min(n.saturating_sub(1)),
+                    KeyCode::Enter => {
+                        if let Some(c) = self.voice_channels().get(sel).cloned() {
+                            self.join_voice(&c);
+                        }
+                    }
+                    KeyCode::Char('m') => self.voice_action("mute"),
+                    KeyCode::Char('d') => self.voice_action("deaf"),
+                    KeyCode::Char('p') => self.voice_action("ptt"),
+                    KeyCode::Char('l') => self.voice_action("leave"),
+                    KeyCode::Char('t') => self.ptt(true),
+                    KeyCode::Char('s') => return self.open_settings_at(Self::TAB_VOICE),
+                    _ => {}
+                }
+                self.overlay = Overlay::Voice(sel);
             }
             Overlay::Prompt(mut p) => match k.code {
                 KeyCode::Esc => {}

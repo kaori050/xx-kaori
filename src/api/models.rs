@@ -63,9 +63,16 @@ pub struct User {
     pub email: Option<String>,
     pub mfa_enabled: bool,
     pub premium_type: Option<u8>,
+    /// avatar hash (CDN: avatars/{id}/{hash}.png)
+    pub avatar: Option<String>,
 }
 
 impl User {
+    /// Discord CDN URL of the avatar, if the user has one.
+    pub fn avatar_url(&self, size: u32) -> Option<String> {
+        let h = self.avatar.as_deref().filter(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))?;
+        Some(format!("https://cdn.discordapp.com/avatars/{}/{h}.png?size={size}", self.id))
+    }
     pub fn display(&self) -> &str {
         match &self.global_name {
             Some(g) if !g.is_empty() => g,

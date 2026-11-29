@@ -95,7 +95,7 @@ pub fn decode(data: &[u8]) -> Result<Decoded, MediaError> {
         for f in dec.into_frames().take(MAX_FRAMES) {
             let f = f.map_err(bad)?;
             let (num, den) = f.delay().numer_denom_ms();
-            let ms = if den == 0 { 100 } else { (num / den).max(20) };
+            let ms = num.checked_div(den).map(|v| v.max(20)).unwrap_or(100);
             delays.push(Duration::from_millis(ms as u64));
             frames.push(shrink(flatten(&f.into_buffer())));
         }
@@ -273,6 +273,60 @@ pub fn graphics_escape(proto: &str, img: &RgbImage, cols: u16, rows: u16) -> Str
 }
 
 // ----------------------------------------------------------------------------- uploads
+/// Read an image, centre-crop it square, scale to ≤512 px and return a PNG data URI
+/// (the format Discord's PATCH /users/@me expects).
+pub fn avatar_data_uri(path: &Path) -> Result<String, MediaError> {
+    check_upload(path)?;
+    let bytes = std::fs::read(path).map_err(|e| MediaError(e.to_string()))?;
+    let d = decode(&bytes)?;
+    let png = square_png(&d.frames[0], 512)?;
+    use base64::Engine;
+    Ok(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png)))
+}
+
+pub fn square_png(img: &RgbImage, max: u32) -> Result<Vec<u8>, MediaError> {
+    let side = img.width().min(img.height()).max(1);
+    let (x, y) = ((img.width() - side) / 2, (img.height() - side) / 2);
+    let crop = image::imageops::crop_imm(img, x, y, side, side).to_image();
+    let target = side.min(max);
+    let scaled = image::imageops::resize(&crop, target, target, image::imageops::FilterType::Triangle);
+    let mut out = std::io::Cursor::new(Vec::new());
+    scaled.write_to(&mut out, image::ImageFormat::Png).map_err(|e| MediaError(e.to_string()))?;
+    Ok(out.into_inner())
+}
+
+/// Symmetric 5×5 "pixel avatar" seeded by a user id, scaled to `px`×`px`.
+pub fn identicon(seed: &str, color: (u8, u8, u8), bg: (u8, u8, u8), px: u32) -> RgbImage {
+    let h = seed.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    let px = px.max(5);
+    let cell = px / 5;
+    let mut img = RgbImage::from_pixel(px, px, image::Rgb([bg.0, bg.1, bg.2]));
+    for row in 0..5u32 {
+        for col in 0..3u32 {
+            if (h >> (row * 3 + col)) & 1 == 1 {
+                for c in [col, 4 - col] {
+                    for y in row * cell..(row + 1) * cell {
+                        for x in c * cell..(c + 1) * cell {
+                            img.put_pixel(x.min(px - 1), y.min(px - 1), image::Rgb([color.0, color.1, color.2]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    img
+}
+
+/// Crop for the zoomable viewer: `zoom` ≥ 1, `pan` in -1..1 of the free space.
+pub fn zoom_crop(img: &RgbImage, zoom: f32, pan: (f32, f32)) -> RgbImage {
+    let z = zoom.max(1.0);
+    let (w, h) = (((img.width() as f32 / z).round() as u32).max(1), ((img.height() as f32 / z).round() as u32).max(1));
+    let (fx, fy) = ((img.width() - w) as f32, (img.height() - h) as f32);
+    let x = (fx * (pan.0.clamp(-1.0, 1.0) + 1.0) / 2.0).round() as u32;
+    let y = (fy * (pan.1.clamp(-1.0, 1.0) + 1.0) / 2.0).round() as u32;
+    image::imageops::crop_imm(img, x.min(img.width() - w), y.min(img.height() - h), w, h).to_image()
+}
+
 pub fn check_upload(path: &Path) -> Result<&'static str, MediaError> {
     let meta = std::fs::metadata(path).map_err(|_| MediaError(format!("{} is not a file", path.display())))?;
     if !meta.is_file() {
@@ -328,6 +382,31 @@ pub fn demo_image(seed: u32, w: u32, h: u32, frames: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn avatar_png_identicon_and_zoom() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.png");
+        std::fs::write(&p, demo_image(3, 300, 200, 1)).unwrap();
+        let uri = avatar_data_uri(&p).unwrap();
+        assert!(uri.starts_with("data:image/png;base64,"));
+        let png = STANDARD.decode(uri.trim_start_matches("data:image/png;base64,")).unwrap();
+        let img = image::load_from_memory(&png).unwrap();
+        assert_eq!((img.width(), img.height()), (200, 200), "centre-cropped square");
+        assert!(avatar_data_uri(&dir.path().join("nope.txt")).is_err());
+        let id = identicon("1234", (255, 0, 0), (0, 0, 0), 50);
+        assert_eq!(id.dimensions(), (50, 50));
+        for y in 0..50 {
+            for x in 0..25 {
+                assert_eq!(id.get_pixel(x, y), id.get_pixel(49 - x, y), "mirror-symmetric");
+            }
+        }
+        assert_ne!(identicon("1", (255, 0, 0), (0, 0, 0), 50), identicon("2", (255, 0, 0), (0, 0, 0), 50));
+        let src = RgbImage::new(400, 200);
+        assert_eq!(zoom_crop(&src, 2.0, (0.0, 0.0)).dimensions(), (200, 100));
+        assert_eq!(zoom_crop(&src, 1.0, (1.0, 1.0)).dimensions(), (400, 200));
+        assert_eq!(zoom_crop(&src, 8.0, (1.0, -1.0)).dimensions(), (50, 25));
+    }
 
     #[test]
     fn decode_png_gif_and_reject_junk() {

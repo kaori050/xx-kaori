@@ -23,7 +23,7 @@ strict_api_only = true
 [ui]
 theme = "black"            # black | blue | green          (F2)
 density = "normal"         # normal | compact
-images = "auto"            # auto (colour previews) | ascii | hide
+images = "auto"            # auto (real pixels via Kitty/Sixel/iTerm2, else colour blocks) | blocks | ascii | hide
 console_mode = "auto"      # auto | on | off — ASCII-only for plain Linux consoles
 message_limit = 50         # messages fetched per channel (1..100)
 
@@ -34,6 +34,19 @@ style = "default"
 # `xx-kaori --font-snippet` (or /termfont) to get a config snippet for your terminal.
 family = "JetBrainsMono Nerd Font"
 size = 13
+
+[colors]
+# Settings → Colours (or the "5 Colours" tab) changes these live.
+accent = "theme"           # theme | cyan magenta amber crimson violet lime ice slate rose orange teal white | "#rrggbb"
+border = "theme"           # theme | accent | a preset | "#rrggbb"
+nicks = "rainbow"          # rainbow (stable per user) | accent | mono
+
+[avatar]
+# Settings → Avatar (or the "6 Avatar" tab). The local image is shown in the TUI;
+# "Upload" sends it to your Discord profile (PATCH /users/@me).
+path = ""                  # PNG/JPG/WebP/GIF; "" = your Discord avatar, else a pixel identicon
+style = "photo"            # photo | pixel | ascii | initials
+frame = "accent"           # accent | a preset | "#rrggbb"
 
 [chat]
 gif_autoplay = true
@@ -51,12 +64,13 @@ auto_open_browser = true   # open the one-time page in a browser when a display 
 helper_port = 0            # 0 = random; fix it (e.g. 8765) for `ssh -N -L 8765:127.0.0.1:8765 host`
 
 [voice]
-# Voice runs in monitoring mode (join/leave, mute/deafen, who's talking);
-# audio transport isn't implemented. These are kept for when it is.
-activation = "voice"       # voice | ptt
+# Real voice: Opus over UDP/RTP with Discord's DAVE end-to-end encryption.
+# Device names as Settings → Voice lists them; "none" = no microphone / no sound.
+activation = "voice"       # voice (voice activity) | ptt (hold T, or Ctrl+Space while typing)
+sensitivity = "medium"     # low | medium | high — how easily voice activity opens the mic
 input = "default"
 output = "default"
-volume = 100               # 0..200
+volume = 100               # volume of others, 0..200
 
 [notify]
 bell = true                # terminal bell on mentions / DMs

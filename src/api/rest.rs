@@ -268,6 +268,15 @@ impl Rest {
     pub async fn ack(&self, channel: &str, id: &str) -> Result<(), ApiError> {
         self.request(Method::POST, &format!("channels/{channel}/messages/{id}/ack"), &[], Body::Json(json!({"token": null}))).await.map(|_| ())
     }
+    /// PATCH /users/@me with a data-URI avatar (what the official settings page sends).
+    pub async fn set_avatar(&self, data_uri: &str) -> Result<User, ApiError> {
+        let v = self.request(Method::PATCH, "users/@me", &[], Body::Json(json!({"avatar": data_uri}))).await?;
+        Ok(serde_json::from_value(v).unwrap_or_default())
+    }
+    /// Open (or fetch the existing) DM channel with a user.
+    pub async fn open_dm(&self, user_id: &str) -> Result<Value, ApiError> {
+        self.request(Method::POST, "users/@me/channels", &[], Body::Json(json!({"recipients": [user_id]}))).await
+    }
     pub async fn search_gifs(&self, q: &str) -> Result<Vec<(String, String, String)>, ApiError> {
         let mut query = vec![("media_format", "gif".to_string()), ("provider", "tenor".into()), ("locale", "en-US".into())];
         let path = if q.trim().is_empty() {

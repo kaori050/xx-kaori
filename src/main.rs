@@ -22,7 +22,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::Parser;
-use crossterm::event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, EventStream, KeyEventKind, MouseEventKind};
+use crossterm::event::{
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, EventStream, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
+};
 use crossterm::execute;
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
 use futures_util::StreamExt;
@@ -70,6 +73,7 @@ struct Cli {
 }
 
 fn restore_terminal() {
+    let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
     let _ = disable_raw_mode();
     let _ = execute!(stdout(), LeaveAlternateScreen, DisableBracketedPaste, DisableMouseCapture, crossterm::cursor::Show);
 }
@@ -196,6 +200,19 @@ async fn run(mut app: App, mut rx: tokio::sync::mpsc::UnboundedReceiver<AppEvent
             return 1;
         }
     };
+    // first frame right away; then ask the terminal what it can do (graphics, key releases)
+    let _ = terminal.draw(|f| ui::draw::draw(f, &app));
+    // Real graphics (Kitty / Sixel / iTerm2) if the terminal answers the query; else half-blocks.
+    // Must run before we start reading terminal events.
+    if !app.console && app.cfg.images == "auto" {
+        let opts = ratatui_image::picker::cap_parser::QueryStdioOptions { timeout: Duration::from_millis(600), ..Default::default() };
+        app.picker = ratatui_image::picker::Picker::from_query_stdio_with_options(opts).ok();
+    }
+    // Key-release events (true push-to-talk) where the terminal supports them (kitty protocol).
+    if crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false)
+        && execute!(stdout(), PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::REPORT_EVENT_TYPES | KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)).is_ok() {
+            app.key_release = true;
+        }
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     let mut dirty = true;
@@ -235,13 +252,13 @@ async fn run(mut app: App, mut rx: tokio::sync::mpsc::UnboundedReceiver<AppEvent
         tokio::select! {
             ev = events.next() => {
                 match ev {
-                    Some(Ok(Event::Key(k))) if k.kind != KeyEventKind::Release => app.on_key(k),
+                    Some(Ok(Event::Key(k))) => app.on_key_event(k),
                     Some(Ok(Event::Paste(text))) => app.on_paste(&text),
                     Some(Ok(Event::Mouse(m))) => {
-                        if let MouseEventKind::Down(_) = m.kind
-                            && m.row == 0 && app.login.is_none() && matches!(app.overlay, Overlay::None) {
-                                app.overlay = Overlay::Accounts(app.active_account_index());
-                            }
+                        if matches!(m.kind, crossterm::event::MouseEventKind::Moved | crossterm::event::MouseEventKind::Drag(_)) {
+                            continue;
+                        }
+                        app.on_mouse(m);
                     }
                     Some(Ok(_)) => {}
                     Some(Err(_)) | None => break,
@@ -259,11 +276,14 @@ async fn run(mut app: App, mut rx: tokio::sync::mpsc::UnboundedReceiver<AppEvent
             }
             _ = tick.tick() => {
                 app.on_tick();
-                // animations / typing expiry / clock: redraw a few times per second
-                if app.tick.is_multiple_of(3) || matches!(app.overlay, Overlay::Viewer(_)) { dirty = true; }
+                // animations / typing expiry / clock: redraw a few times per second;
+                // live meters (voice, mic test) want ~10 fps
+                let live_audio = app.voice.is_some() || app.engine.testing();
+                if app.tick.is_multiple_of(3) || live_audio || matches!(app.overlay, Overlay::Viewer(_)) { dirty = true; }
             }
         }
     }
+    app.leave_voice_quietly();
     if let Some(n) = app.net.as_mut() {
         n.stop();
     }

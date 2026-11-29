@@ -57,6 +57,20 @@ pub struct Config {
     pub message_limit: u16,
     pub request_timeout_secs: u64,
     pub console_mode: String,
+    /// accent colour: "theme" (the theme's own), a preset name or "#rrggbb"
+    pub accent_color: String,
+    /// panel border colour: "theme", "accent", a preset name or "#rrggbb"
+    pub border_color: String,
+    /// nick colours: "rainbow" (stable per user) | "accent" | "mono"
+    pub nick_colors: String,
+    /// local avatar image (PNG/JPG/WebP/GIF) shown in the TUI; "" = Discord avatar / pixel identicon
+    pub avatar_path: String,
+    /// "photo" | "pixel" | "ascii" | "initials"
+    pub avatar_style: String,
+    /// avatar frame colour: "accent", a preset name or "#rrggbb"
+    pub avatar_frame: String,
+    /// voice-activity sensitivity: "low" | "medium" | "high"
+    pub voice_sensitivity: String,
     /// where /theme, settings etc. are written back ("" = don't persist)
     #[serde(skip)]
     pub config_path: Option<PathBuf>,
@@ -97,6 +111,13 @@ impl Default for Config {
             message_limit: 50,
             request_timeout_secs: 15,
             console_mode: "auto".into(),
+            accent_color: "theme".into(),
+            border_color: "theme".into(),
+            nick_colors: "rainbow".into(),
+            avatar_path: String::new(),
+            avatar_style: "photo".into(),
+            avatar_frame: "accent".into(),
+            voice_sensitivity: "medium".into(),
             config_path: None,
             discovered_gateway: String::new(),
         }
@@ -106,9 +127,12 @@ impl Default for Config {
 pub const THEMES: [&str; 3] = ["black", "blue", "green"];
 pub const FONT_STYLES: [&str; 4] = ["default", "bold-headers", "nerd-icons", "retro-ascii"];
 pub const DENSITIES: [&str; 2] = ["normal", "compact"];
-pub const IMAGE_MODES: [&str; 3] = ["auto", "ascii", "hide"];
+pub const IMAGE_MODES: [&str; 4] = ["auto", "blocks", "ascii", "hide"];
 pub const ENCRYPTIONS: [&str; 4] = ["off", "rot13", "xor", "base64"];
 pub const NOTIFY_LEVELS: [&str; 3] = ["all", "mentions", "off"];
+pub const NICK_MODES: [&str; 3] = ["rainbow", "accent", "mono"];
+pub const AVATAR_STYLES: [&str; 4] = ["photo", "pixel", "ascii", "initials"];
+pub const SENSITIVITIES: [&str; 3] = ["low", "medium", "high"];
 
 fn host_of(url: &str) -> String {
     Url::parse(url).ok().and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase())).unwrap_or_default()
@@ -175,7 +199,10 @@ impl Config {
                 _ => return invalid(format!("DISCORD_GATEWAY_URL={:?} is invalid; expected wss://host or auto", self.gateway_url)),
             }
         }
-        let checks: [(&str, &str, &[&str]); 6] = [
+        let checks: [(&str, &str, &[&str]); 9] = [
+            ("colors.nicks", &self.nick_colors, &NICK_MODES),
+            ("avatar.style", &self.avatar_style, &AVATAR_STYLES),
+            ("voice.sensitivity", &self.voice_sensitivity, &SENSITIVITIES),
             ("theme", &self.theme, &THEMES),
             ("font style", &self.font_style, &FONT_STYLES),
             ("density", &self.density, &DENSITIES),
@@ -199,6 +226,12 @@ impl Config {
         }
         if !(1..=100).contains(&self.message_limit) {
             return invalid("message_limit must be 1..100");
+        }
+        for (name, v, extra) in [("colors.accent", &self.accent_color, "theme"), ("colors.border", &self.border_color, "theme"), ("avatar.frame", &self.avatar_frame, "accent")] {
+            let ok = v == extra || (name == "colors.border" && v == "accent") || crate::ui::theme::parse_color(v).is_some();
+            if !ok {
+                return invalid(format!("{name}={v:?}; expected {extra}, a preset ({}) or #rrggbb", crate::ui::theme::ACCENT_NAMES.join(", ")));
+            }
         }
         if self.voice_volume > 200 {
             return invalid("voice volume must be 0..200");
@@ -318,6 +351,13 @@ fn apply_toml(cfg: &mut Config, t: &toml::Table) -> Result<(), ConfigError> {
     if let Some(v) = s("voice", "volume") {
         cfg.voice_volume = v.parse().map_err(|_| ConfigError::Invalid("voice volume".into()))?;
     }
+    if let Some(v) = s("voice", "sensitivity") { cfg.voice_sensitivity = v; }
+    if let Some(v) = s("colors", "accent") { cfg.accent_color = v; }
+    if let Some(v) = s("colors", "border") { cfg.border_color = v; }
+    if let Some(v) = s("colors", "nicks") { cfg.nick_colors = v; }
+    if let Some(v) = s("avatar", "path") { cfg.avatar_path = v; }
+    if let Some(v) = s("avatar", "style") { cfg.avatar_style = v; }
+    if let Some(v) = s("avatar", "frame") { cfg.avatar_frame = v; }
     if let Some(v) = s("notify", "bell") { cfg.bell = parse_bool(&v, "bell")?; }
     if let Some(v) = s("notify", "level") { cfg.notify_level = v; }
     if let Some(v) = s("perks", "status") { cfg.custom_status = v; }
@@ -342,6 +382,7 @@ fn apply_env(cfg: &mut Config, env: &HashMap<String, String>) -> Result<(), Conf
     if let Some(v) = get("XX_KAORI_FONT") { cfg.font_style = v; }
     if let Some(v) = get("XX_KAORI_IMAGES") { cfg.images = v; }
     if let Some(v) = get("XX_KAORI_CONSOLE") { cfg.console_mode = v; }
+    if let Some(v) = get("XX_KAORI_ACCENT") { cfg.accent_color = v; }
     if let Some(v) = get("XX_KAORI_CAPTCHA_PORT") {
         cfg.captcha_helper_port = v.parse().map_err(|_| ConfigError::Invalid("XX_KAORI_CAPTCHA_PORT".into()))?;
     }

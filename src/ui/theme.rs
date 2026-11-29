@@ -104,6 +104,71 @@ pub fn palette(name: &str) -> Palette {
     }
 }
 
+/// Accent presets offered in Settings → Colours (name, label, colour).
+pub const ACCENTS: [(&str, &str, u32); 12] = [
+    ("cyan", "Cyan", 0x22d3ee),
+    ("magenta", "Magenta", 0xff4fd8),
+    ("amber", "Amber / gold", 0xffb020),
+    ("crimson", "Crimson", 0xff3355),
+    ("violet", "Violet", 0xa78bfa),
+    ("lime", "Lime", 0xa3e635),
+    ("ice", "Ice blue", 0x9be7ff),
+    ("slate", "Slate", 0x94a3b8),
+    ("rose", "Rose", 0xff8fab),
+    ("orange", "Orange", 0xff7a1a),
+    ("teal", "Teal", 0x2dd4bf),
+    ("white", "White", 0xf5f5f7),
+];
+pub const ACCENT_NAMES: [&str; 12] = ["cyan", "magenta", "amber", "crimson", "violet", "lime", "ice", "slate", "rose", "orange", "teal", "white"];
+
+/// A preset name or `#rrggbb` / `rrggbb` → colour.
+pub fn parse_color(s: &str) -> Option<Color> {
+    let s = s.trim();
+    if let Some((_, _, hex)) = ACCENTS.iter().find(|(n, _, _)| n.eq_ignore_ascii_case(s)) {
+        return Some(rgb(*hex));
+    }
+    let h = s.strip_prefix('#').unwrap_or(s);
+    if h.len() == 6 && h.chars().all(|c| c.is_ascii_hexdigit()) {
+        return u32::from_str_radix(h, 16).ok().map(rgb);
+    }
+    None
+}
+
+pub fn to_rgb(c: Color) -> (u8, u8, u8) {
+    match c {
+        Color::Rgb(r, g, b) => (r, g, b),
+        _ => (200, 200, 200),
+    }
+}
+
+/// Mix two colours: t=0 → a, t=1 → b.
+pub fn mix(a: Color, b: Color, t: f32) -> Color {
+    let ((r1, g1, b1), (r2, g2, b2)) = (to_rgb(a), to_rgb(b));
+    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t.clamp(0.0, 1.0)).round() as u8;
+    Color::Rgb(f(r1, r2), f(g1, g2), f(b1, b2))
+}
+
+/// Theme + user colour choices. `accent`/`border`: "theme", "accent" (border only), preset or hex.
+pub fn customized(theme: &str, accent: &str, border: &str) -> Palette {
+    let mut p = palette(theme);
+    if let Some(a) = parse_color(accent).filter(|_| accent != "theme") {
+        p.accent = a;
+        p.accent2 = mix(a, p.text, 0.45);
+        p.border_focus = a;
+        p.select_bg = mix(p.bg, a, 0.22);
+    }
+    match border {
+        "theme" | "" => {}
+        "accent" => p.border = mix(p.bg, p.accent, 0.55),
+        other => {
+            if let Some(c) = parse_color(other) {
+                p.border = c;
+            }
+        }
+    }
+    p
+}
+
 pub fn next_theme(current: &str) -> &'static str {
     match current {
         "black" => "blue",
@@ -142,5 +207,22 @@ mod tests {
         assert_ne!(BLACK.accent, GREEN.accent);
         assert_eq!(BLACK.bg, Color::Rgb(0, 0, 0));
         assert_eq!(nick_color("42"), nick_color("42"));
+    }
+
+    #[test]
+    fn accents_hex_and_custom_palettes() {
+        assert_eq!(parse_color("#ff0080"), Some(Color::Rgb(255, 0, 128)));
+        assert_eq!(parse_color("00ff00"), Some(Color::Rgb(0, 255, 0)));
+        assert_eq!(parse_color("Cyan"), Some(rgb(0x22d3ee)));
+        assert_eq!(parse_color("#12345"), None);
+        assert_eq!(parse_color("nope"), None);
+        let p = customized("black", "magenta", "accent");
+        assert_eq!(p.accent, rgb(0xff4fd8));
+        assert_eq!(p.border_focus, p.accent);
+        assert_ne!(p.border, BLACK.border);
+        let same = customized("blue", "theme", "theme");
+        assert_eq!(same, BLUE);
+        assert_eq!(customized("green", "#000000", "#ffffff").border, Color::Rgb(255, 255, 255));
+        assert_eq!(mix(Color::Rgb(0, 0, 0), Color::Rgb(200, 100, 0), 0.5), Color::Rgb(100, 50, 0));
     }
 }

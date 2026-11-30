@@ -17,6 +17,13 @@ use crate::demo::Demo;
 use crate::gateway::{self, GwCommand, GwEvent};
 use crate::media::{self, Decoded, cache};
 
+/// Pick the TLS crypto backend once, before any HTTPS / WSS connection.
+/// Our dependency tree enables both rustls backends (`ring` via songbird's reqwest,
+/// `aws-lc-rs` via ours), and rustls refuses to guess — it panics on the first handshake.
+pub fn init_tls() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 pub enum AppEvent {
     Gw(GwEvent),
     Captcha(CaptchaRequest),
@@ -503,5 +510,19 @@ mod tests {
         assert!(clean_token("short").is_err());
         assert!(clean_token("has spaces in the token value here").is_err());
         assert_eq!(clean_token(" \"user.token-123456789_abcdefghij\" ").unwrap(), "user.token-123456789_abcdefghij");
+    }
+}
+
+#[cfg(test)]
+mod tls_tests {
+    #[tokio::test]
+    async fn tls_backend_is_chosen_and_https_fails_cleanly() {
+        super::init_tls();
+        super::init_tls(); // idempotent
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+        let rest = crate::api::rest::Rest::new("https://127.0.0.1:9/api/v10", Some("t".into()), 2, None).unwrap();
+        assert!(rest.me().await.is_err(), "refused connection → error, not a panic");
+        let ws = tokio_tungstenite::connect_async("wss://127.0.0.1:9/").await;
+        assert!(ws.is_err());
     }
 }

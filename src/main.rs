@@ -139,6 +139,7 @@ fn graphics_picker(env: &HashMap<String, String>) -> Option<ratatui_image::picke
 }
 
 fn main() {
+    net::init_tls();
     let cli = Cli::parse();
     let env: HashMap<String, String> = std::env::vars().collect();
     let mut cfg = match config::load(cli.config.as_deref(), cli.env_file.as_deref(), &env) {
@@ -245,8 +246,15 @@ fn main() {
 async fn run(mut app: App, mut rx: tokio::sync::mpsc::UnboundedReceiver<AppEvent>) -> i32 {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        // a panic anywhere (also in a background task) ends the session: put the terminal
+        // back, show the message, exit — instead of a half-alive UI on a cooked terminal
+        let was_active = TERMINAL_ACTIVE.load(Ordering::SeqCst);
         restore_terminal();
         default_hook(info);
+        if was_active {
+            eprintln!("xx-kaori crashed — please report the message above. Your terminal has been restored.");
+            std::process::exit(101);
+        }
     }));
     let _guard = match setup_terminal() {
         Ok(g) => g,

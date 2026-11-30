@@ -32,11 +32,11 @@ impl Demo {
             d.push("110", who.clone(), &format!("older message #{i}"), None);
         }
         let seed: [(&str, &Value, &str); 9] = [
-            ("110", &alice, "Welcome to XX Kaori demo mode — nothing here touches the network."),
+            ("110", &alice, "Welcome to XX Kaori demo mode - nothing here touches the network."),
             ("110", &bot, "Press S for settings, A for accounts, V for voice, ? for help. Try :fire: :skull: :cat:"),
             ("110", &alice, "↑/↓ selects a message, Enter opens its menu: reply, edit, delete, encrypt, open image, bookmark."),
-            ("111", &bot, "Themes: black, blue, green — switch them in Settings (S) or with F2."),
-            ("113", &alice, "v1.0: rewritten in Rust — instant start, smooth scrolling"),
+            ("111", &bot, "Themes: black, blue, green - switch them in Settings (S) or with F2."),
+            ("113", &alice, "v1.0: rewritten in Rust - instant start, smooth scrolling"),
             ("210", &alice, "Green-on-black forever."),
             ("900", &alice, "Hey! This is a direct message."),
             ("901", &bob, "brb, compiling the kernel"),

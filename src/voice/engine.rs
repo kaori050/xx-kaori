@@ -3,7 +3,7 @@
 //! the microphone and plays everyone else.
 //!
 //! Threads: one audio thread owns the cpal streams (they aren't `Send` everywhere), one
-//! tokio task owns the songbird driver. They meet in [`Shared`] — ring buffers + atomics —
+//! tokio task owns the songbird driver. They meet in [`Shared`] - ring buffers + atomics -
 //! so nothing ever blocks the UI. Missing devices are reported, never fatal.
 
 use std::io::{Read, Seek, SeekFrom};
@@ -34,7 +34,7 @@ fn host_devices(input: bool) -> Vec<String> {
     names
 }
 
-/// (microphones, outputs) — names as the OS shows them.
+/// (microphones, outputs) - names as the OS shows them.
 pub fn list_devices() -> (Vec<String>, Vec<String>) {
     (host_devices(true), host_devices(false))
 }
@@ -155,7 +155,7 @@ fn open_output(shared: &Arc<Shared>, name: &str) -> Result<cpal::Stream, String>
 
 impl AudioHandle {
     /// Start capture (and playback if `playback`) on a dedicated thread. Problems become notes
-    /// in `shared` and `input_ok` / `output_ok` stay false — the call goes on without them.
+    /// in `shared` and `input_ok` / `output_ok` stay false - the call goes on without them.
     pub fn start(shared: Arc<Shared>, input: &str, output: &str, playback: bool) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let (input, output) = (input.to_string(), output.to_string());
@@ -169,7 +169,7 @@ impl AudioHandle {
                         Some(s)
                     }
                     Err(e) => {
-                        shared.note(format!("{e} — listen-only"));
+                        shared.note(format!("{e} - listen-only"));
                         None
                     }
                 };
@@ -180,7 +180,7 @@ impl AudioHandle {
                             Some(s)
                         }
                         Err(e) => {
-                            shared.note(format!("{e} — you won't hear others"));
+                            shared.note(format!("{e} - you won't hear others"));
                             None
                         }
                     }

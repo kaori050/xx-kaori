@@ -1,4 +1,4 @@
-//! Application state + input handling (no drawing here — see ui/draw.rs).
+//! Application state + input handling (no drawing here - see ui/draw.rs).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -130,7 +130,7 @@ impl SettingKind {
             }
             SettingKind::Device(input) => {
                 let list = devices.map(|d| if *input { d.0.clone() } else { d.1.clone() }).unwrap_or_default();
-                let none = if *input { "None — listen only" } else { "None — silent" };
+                let none = if *input { "None - listen only" } else { "None - silent" };
                 std::iter::once(("System default".to_string(), "default".to_string()))
                     .chain(list.into_iter().map(|n| (n.clone(), n)))
                     .chain(std::iter::once((none.to_string(), "none".to_string())))
@@ -289,7 +289,7 @@ pub struct App {
     pub hq_request: Option<(String, u16, u16)>,
     /// clickable regions of the last frame (later entries are on top)
     pub hits: RefCell<Vec<(Rect, Hit)>>,
-    /// terminal graphics (Kitty / Sixel / iTerm2) — None = colour half-blocks
+    /// terminal graphics (Kitty / Sixel / iTerm2) - None = colour half-blocks
     pub picker: Option<ratatui_image::picker::Picker>,
     /// encoded terminal images, keyed by url|size|frame|zoom
     pub gfx: RefCell<HashMap<String, ratatui_image::protocol::Protocol>>,
@@ -305,9 +305,9 @@ pub struct App {
 pub const HELP_KEYS: [(&str, &str); 22] = [
     ("Tab / Shift+Tab", "move between panels: servers · channels · messages · input"),
     ("↑ / ↓ · Enter", "move · open channel or join voice · message actions menu"),
-    ("S / F7", "Settings — theme, font, density, images, encryption, voice, network"),
-    ("A / F12", "Accounts — swap, add, remove (also click the header)"),
-    ("V", "Voice — join a channel / voice controls"),
+    ("S / F7", "Settings - theme, font, density, images, encryption, voice, network"),
+    ("A / F12", "Accounts - swap, add, remove (also click the header)"),
+    ("V", "Voice - join a channel / voice controls"),
     ("M · D · P · L", "voice: microphone · sound · push-to-talk · leave"),
     ("F", "search messages (/find words from:name)"),
     ("G / F6 · U / F5", "send a GIF · attach an image"),
@@ -397,7 +397,7 @@ impl App {
         theme::customized(&self.cfg.theme, &self.cfg.accent_color, &self.cfg.border_color)
     }
 
-    /// Which screen is up — when it changes, the terminal is repainted from scratch.
+    /// Which screen is up - when it changes, the terminal is repainted from scratch.
     pub fn screen_kind(&self) -> String {
         let o = match &self.overlay {
             Overlay::None => "main".to_string(),
@@ -712,14 +712,14 @@ impl App {
                         && &cur.token == t {
                             self.accounts.forget(&cur.user_id);
                         }
-                    self.show_login(&format!("session ended: {rest} — please log in again"));
+                    self.show_login(&format!("session ended: {rest} - please log in again"));
                 } else {
                     self.status = "error".into();
-                    self.error(format!("startup failed: {e} — /reconnect to retry"));
+                    self.error(format!("startup failed: {e} - /reconnect to retry"));
                 }
             }
             AppEvent::Gw(GwEvent::Status(s)) => self.status = s,
-            AppEvent::Gw(GwEvent::AuthFailed) => self.show_login("session ended: the gateway rejected the token — log in again"),
+            AppEvent::Gw(GwEvent::AuthFailed) => self.show_login("session ended: the gateway rejected the token - log in again"),
             AppEvent::Gw(GwEvent::Dispatch(name, data)) => self.on_dispatch(&name, &data),
             AppEvent::History { channel, before, result } => {
                 self.loading_older = false;
@@ -869,7 +869,7 @@ impl App {
                 l.ticket = Some(ticket);
                 l.field = 4;
                 l.password.clear();
-                l.status = "2FA is on — enter the 6-digit code from your authenticator app".into();
+                l.status = "2FA is on - enter the 6-digit code from your authenticator app".into();
                 l.error = false;
             }
             AuthEvent::Failed(e) => {
@@ -890,11 +890,11 @@ impl App {
         let mut status;
         if !url.is_empty() {
             if self.cfg.auto_open_captcha_browser && display && captcha::open_in_browser(&url, &self.env) {
-                status = "Opened in your browser — solve it there; this dialog continues by itself.".into();
+                status = "Opened in your browser - solve it there; this dialog continues by itself.".into();
             } else {
                 let tool = captcha::copy_text(&url, &self.env);
                 status = format!(
-                    "No graphical browser here. Open the link on a machine with a browser ({}), solve it — or paste the token below.",
+                    "No graphical browser here. Open the link on a machine with a browser ({}), solve it - or paste the token below.",
                     tool.map(|t| format!("copied with {t}")).unwrap_or_else(|| "copy it from above".into())
                 );
                 if ssh {
@@ -902,7 +902,7 @@ impl App {
                 }
             }
         } else {
-            status = "The helper page couldn't start — paste a solved token below or cancel.".into();
+            status = "The helper page couldn't start - paste a solved token below or cancel.".into();
         }
         self.notify(format!("Discord wants a CAPTCHA to {}", req.action));
         self.overlay = Overlay::Captcha(Box::new(CaptchaUi {
@@ -953,7 +953,7 @@ impl App {
         if let Overlay::Gifs(g) = &mut self.overlay
             && g.dirty_at.is_some_and(|t| t.elapsed() > Duration::from_millis(250)) {
                 g.dirty_at = None;
-                g.status = "searching…".into();
+                g.status = "searching...".into();
                 search = Some(g.query.text.clone());
             }
         if let (Some(q), Some(n)) = (search, &self.net) {
@@ -1038,7 +1038,7 @@ impl App {
         }
         let caption = if self.input.text.starts_with('/') { String::new() } else { self.input.take() };
         let reply = self.reply_to.take().map(|m| m.id);
-        self.notify(format!("uploading {}…", files.iter().filter_map(|f| f.file_name()?.to_str()).collect::<Vec<_>>().join(", ")));
+        self.notify(format!("uploading {}...", files.iter().filter_map(|f| f.file_name()?.to_str()).collect::<Vec<_>>().join(", ")));
         if let Some(n) = &self.net {
             n.send(c, caption, reply, files);
         }
@@ -1058,7 +1058,7 @@ impl App {
                     Err(e) => self.error(e.0),
                 }
             }
-            Ok(_) => self.error("nothing to encrypt — e.g. /enc rot13 hello"),
+            Ok(_) => self.error("nothing to encrypt - e.g. /enc rot13 hello"),
             Err(e) => self.error(e.0),
         }
     }
@@ -1215,7 +1215,7 @@ impl App {
                 self.notify(format!("TELEMETRY_ENABLED=false · STRICT_API_ONLY={} · allowed: {hosts} · media CDN: {}",
                     self.cfg.strict_api_only, if self.cfg.media_enabled() { self.cfg.media_hosts.join(", ") } else { "off".into() }));
             }
-            other => self.error(format!("unknown command /{other} — press ? for help")),
+            other => self.error(format!("unknown command /{other} - press ? for help")),
         }
     }
 
@@ -1266,7 +1266,7 @@ impl App {
             },
             "export" => match target(rest, &self.env) {
                 Some(t) => match fonts::export(&config::config_dir(&self.env), &t, &self.cfg.terminal_font_family, self.cfg.terminal_font_size) {
-                    Ok((p, how)) => self.notify(format!("wrote {} — {how}", p.display())),
+                    Ok((p, how)) => self.notify(format!("wrote {} - {how}", p.display())),
                     Err(e) => self.error(e),
                 },
                 None => self.error(format!("terminal not detected: /termfont export <{}>", fonts::TERMINALS.join("|"))),
@@ -1276,7 +1276,7 @@ impl App {
                     Ok((name, text, how)) => self.notify(format!("{t} → {name}: {} ({how})", text.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>().join(" ; "))),
                     Err(e) => self.error(e),
                 },
-                None => self.error(format!("terminal not detected — /termfont <{}>", fonts::TERMINALS.join("|"))),
+                None => self.error(format!("terminal not detected - /termfont <{}>", fonts::TERMINALS.join("|"))),
             },
         }
     }
@@ -1331,7 +1331,7 @@ impl App {
         }
         let snippet: String = m.content.chars().take(40).collect();
         self.overlay = Overlay::Menu(Menu {
-            title: format!("Delete for everyone? “{snippet}”"),
+            title: format!("Delete for everyone? '{snippet}'"),
             items: vec![("✕ Yes, delete it".into(), Action::ConfirmDelete(m.channel_id.clone(), m.id.clone())), ("Cancel".into(), Action::Noop)],
             sel: 0,
         });
@@ -1373,7 +1373,7 @@ impl App {
                     }
                 } else {
                     self.wanted_media.borrow_mut().push(md.fetch_url.clone());
-                    self.notify("loading… press O again in a moment");
+                    self.notify("loading... press O again in a moment");
                 }
             }
         }
@@ -1394,8 +1394,8 @@ impl App {
         }
         items.push(("» Copy text".into(), Action::Msg("copy", id.clone())));
         match self.cipher.incoming(&m.content) {
-            Some(d) if !d.ok => items.push(("» Decrypt with a key…".into(), Action::Msg("decrypt", id.clone()))),
-            None if own => items.push(("» Encrypt this message…".into(), Action::Msg("encrypt", id.clone()))),
+            Some(d) if !d.ok => items.push(("» Decrypt with a key...".into(), Action::Msg("decrypt", id.clone()))),
+            None if own => items.push(("» Encrypt this message...".into(), Action::Msg("encrypt", id.clone()))),
             _ => {}
         }
         for e in ["🔥", "💀", "😂", "👍", "👀"] {
@@ -1442,12 +1442,12 @@ impl App {
                             .iter()
                             .map(|mode| (format!("Encrypt as {mode}{}", if *mode == "xor" { " (asks for a key)" } else { "" }), Action::EncryptAs(id.clone(), mode)))
                             .collect();
-                        self.overlay = Overlay::Menu(Menu { title: "Encrypt this message as…".into(), items, sel: 0 });
+                        self.overlay = Overlay::Menu(Menu { title: "Encrypt this message as...".into(), items, sel: 0 });
                     }
                     "bookmark" => self.toggle_bookmark(&m),
                     "quote" => {
                         let first = m.body().lines().next().unwrap_or("").to_string();
-                        self.input.set(&format!("> {}: {first} — ", m.author.display()));
+                        self.input.set(&format!("> {}: {first} - ", m.author.display()));
                         self.focus = Focus::Input;
                     }
                     _ => {}
@@ -1498,7 +1498,7 @@ impl App {
                         }
                         None => {
                             self.reset();
-                            self.show_login("account removed — log in again");
+                            self.show_login("account removed - log in again");
                         }
                     }
                 } else {
@@ -1507,11 +1507,11 @@ impl App {
             }
             Action::AddAccount => {
                 if self.demo {
-                    self.error("demo mode — start without --demo to log in");
+                    self.error("demo mode - start without --demo to log in");
                     return;
                 }
                 self.reset();
-                self.show_login("log in to another account — saved accounts are listed above");
+                self.show_login("log in to another account - saved accounts are listed above");
             }
             Action::OpenDm(uid) => {
                 let existing = self.st.dms.iter().find(|c| !c.is_group_dm() && c.recipients.iter().any(|r| r.id == uid)).cloned();
@@ -1536,7 +1536,7 @@ impl App {
                 let tool = captcha::copy_text(&t, &self.env);
                 self.notify(match tool {
                     Some(tool) => format!("copied {t} ({tool})"),
-                    None => format!("no clipboard tool — {t}"),
+                    None => format!("no clipboard tool - {t}"),
                 });
             }
             Action::Logout => self.command("logout"),
@@ -1587,7 +1587,7 @@ impl App {
         if self.demo {
             session.self_mute = false;
             session.self_deaf = false;
-            session.link = Link::Monitoring("demo — no network, speaking indicators are simulated".into());
+            session.link = Link::Monitoring("demo - no network, speaking indicators are simulated".into());
         }
         self.sync_voice_flags(&session);
         // DMs/group calls: the voice server is keyed by the channel id
@@ -1595,7 +1595,7 @@ impl App {
         if let Some(n) = &self.net {
             n.gateway(GwCommand::VoiceState { guild, channel: Some(c.id.clone()), mute: session.self_mute, deaf: session.self_deaf });
         }
-        self.notify(if self.demo { format!("joined {} (demo: no audio, speaking is simulated)", c.label()) } else { format!("joining {} …", c.label()) });
+        self.notify(if self.demo { format!("joined {} (demo: no audio, speaking is simulated)", c.label()) } else { format!("joining {} ...", c.label()) });
         self.voice = Some(session);
     }
 
@@ -1682,7 +1682,7 @@ impl App {
         if let Some(n) = &self.net {
             n.gateway(GwCommand::VoiceState { guild: (g != DM_GUILD).then_some(g), channel: Some(c), mute: true, deaf: true });
         }
-        self.error(format!("voice: {why} — staying in monitoring mode"));
+        self.error(format!("voice: {why} - staying in monitoring mode"));
     }
 
     fn on_voice_event(&mut self, ev: VoiceEvent) {
@@ -1691,7 +1691,7 @@ impl App {
                 if let Some(v) = self.voice.as_mut() {
                     v.link = Link::Connected;
                     let name = v.channel_name.clone();
-                    self.notify(format!("connected to {name} — M mic · D sound · {}", if self.cfg.voice_activation == "ptt" { "hold T to talk" } else { "voice activity" }));
+                    self.notify(format!("connected to {name} - M mic · D sound · {}", if self.cfg.voice_activation == "ptt" { "hold T to talk" } else { "voice activity" }));
                 }
             }
             VoiceEvent::Info(t) => self.notify(t),
@@ -1700,7 +1700,7 @@ impl App {
                 if let Some(v) = self.voice.as_mut()
                     && v.link == Link::Connected && why != "left" {
                         v.link = Link::Connecting;
-                        self.notify(format!("voice connection dropped ({why}) — reconnecting…"));
+                        self.notify(format!("voice connection dropped ({why}) - reconnecting..."));
                     }
             }
         }
@@ -1708,7 +1708,7 @@ impl App {
 
     pub fn voice_action(&mut self, what: &str) {
         let Some(v) = self.voice.as_mut() else {
-            self.notify("not in a voice channel — press V to join one");
+            self.notify("not in a voice channel - press V to join one");
             return;
         };
         match what {
@@ -1817,7 +1817,7 @@ impl App {
                 SettingItem { key: "colours_reset", label: "Reset colours to the theme", kind: Button },
             ]),
             ("Avatar", vec![
-                SettingItem { key: "avatar_pick", label: "Choose an image from disk…", kind: Button },
+                SettingItem { key: "avatar_pick", label: "Choose an image from disk...", kind: Button },
                 SettingItem { key: "avatar_upload", label: "Upload it as my Discord avatar", kind: Button },
                 SettingItem { key: "avatar_style", label: "Show it as", kind: Choice(vec![("Photo", "photo"), ("Pixel art", "pixel"), ("ASCII", "ascii"), ("Initials", "initials")]) },
                 SettingItem { key: "avatar_frame", label: "Frame colour", kind: Colour("accent") },
@@ -1867,7 +1867,7 @@ impl App {
             "avatar_style" => c.avatar_style.clone(),
             "avatar_frame" => c.avatar_frame.clone(),
             "avatar_frame_hex" => hex(&c.avatar_frame),
-            "avatar_pick" => if c.avatar_path.is_empty() { "none — using your Discord avatar / pixel art".into() } else { c.avatar_path.clone() },
+            "avatar_pick" => if c.avatar_path.is_empty() { "none - using your Discord avatar / pixel art".into() } else { c.avatar_path.clone() },
             "avatar_upload" => if c.avatar_path.is_empty() { "choose an image first".into() } else { "PATCH /users/@me (may ask for a CAPTCHA)".into() },
             "images" => c.images.clone(),
             "gif_autoplay" => c.gif_autoplay.to_string(),
@@ -1886,7 +1886,7 @@ impl App {
             "api_base_url" => c.api_base_url.clone(),
             "auto_open_captcha_browser" => c.auto_open_captcha_browser.to_string(),
             "strict_api_only" => c.strict_api_only.to_string(),
-            "telemetry" => "disabled permanently — no analytics, metrics or crash reports".into(),
+            "telemetry" => "disabled permanently - no analytics, metrics or crash reports".into(),
             _ => String::new(),
         }
     }
@@ -1936,7 +1936,7 @@ impl App {
         let v = if v.len() == 6 && v.chars().all(|c| c.is_ascii_hexdigit()) { format!("#{v}") } else { v };
         let special = matches!((field, v.as_str()), ("accent", "theme") | ("border", "theme") | ("border", "accent") | ("frame", "accent"));
         if !special && theme::parse_color(&v).is_none() {
-            return Err(format!("{value:?} isn't a colour — use #RRGGBB or one of: {}", theme::ACCENT_NAMES.join(", ")));
+            return Err(format!("{value:?} isn't a colour - use #RRGGBB or one of: {}", theme::ACCENT_NAMES.join(", ")));
         }
         match field {
             "accent" => {
@@ -1968,7 +1968,7 @@ impl App {
         self.media.clear_errors();
         self.gfx.borrow_mut().clear();
         self.persist("avatar", "path", path.into());
-        self.notify("avatar set — shown in the top bar and on your profile card · Settings → Avatar → Upload sends it to Discord");
+        self.notify("avatar set - shown in the top bar and on your profile card · Settings → Avatar → Upload sends it to Discord");
         self.overlay = Overlay::Settings(Settings { tab: Self::TAB_AVATAR, item: 1, editing: None });
     }
 
@@ -1989,7 +1989,7 @@ impl App {
                 match &self.net {
                     Some(n) => {
                         n.set_avatar(PathBuf::from(&self.cfg.avatar_path));
-                        self.notify("uploading avatar…");
+                        self.notify("uploading avatar...");
                     }
                     None => return Err("not connected".into()),
                 }
@@ -2024,7 +2024,7 @@ impl App {
         self.render_cache.borrow_mut().clear();
         self.persist("fonts", "style", st.name.into());
         if st.name == "nerd-icons" {
-            self.notify("font: Nerd Icons — your terminal needs a Nerd Font (/termfont)");
+            self.notify("font: Nerd Icons - your terminal needs a Nerd Font (/termfont)");
         }
     }
 
@@ -2048,7 +2048,7 @@ impl App {
                 let input = self.cfg.voice_input.clone();
                 self.engine.mic_test(b, &input)?;
                 if b {
-                    self.notify("speak — the level meter below should move");
+                    self.notify("speak - the level meter below should move");
                 }
             }
             "voice_sensitivity" => {
@@ -2134,7 +2134,7 @@ impl App {
                 self.cfg.api_base_url = trial.api_base_url.clone();
                 self.cfg.discovered_gateway.clear();
                 self.persist("api", "base_url", trial.api_base_url.into());
-                self.notify("API_BASE_URL saved — used from the next (re)connect · /reconnect");
+                self.notify("API_BASE_URL saved - used from the next (re)connect · /reconnect");
             }
             "auto_open_captcha_browser" => {
                 self.cfg.auto_open_captcha_browser = b;
@@ -2210,7 +2210,7 @@ impl App {
         if ctrl && k.code == KeyCode::Char(' ') && self.login.is_none() {
             return self.ptt(true);
         }
-        // Alt+1…7 opens a top-bar tab from anywhere (except the CAPTCHA dialog / login)
+        // Alt+1...7 opens a top-bar tab from anywhere (except the CAPTCHA dialog / login)
         if alt
             && let KeyCode::Char(c @ '1'..='7') = k.code
             && self.login.is_none() && !matches!(self.overlay, Overlay::Captcha(_)) {
@@ -2693,7 +2693,7 @@ impl App {
                     0 => {
                         if let Some(acc) = self.accounts.accounts.get(l.saved).cloned() {
                             l.busy = true;
-                            l.status = format!("checking {} …", acc.handle());
+                            l.status = format!("checking {} ...", acc.handle());
                             l.error = false;
                             if let Some(a) = &self.auth {
                                 a.token(&acc.token);
@@ -2702,7 +2702,7 @@ impl App {
                     }
                     1 => {
                         l.busy = true;
-                        l.status = "checking the token with /users/@me …".into();
+                        l.status = "checking the token with /users/@me ...".into();
                         l.error = false;
                         let t = l.token.text.clone();
                         if let Some(a) = &self.auth {
@@ -2717,7 +2717,7 @@ impl App {
                             return;
                         }
                         l.busy = true;
-                        l.status = "logging in …".into();
+                        l.status = "logging in ...".into();
                         l.error = false;
                         let (lg, pw) = (l.login.text.trim().to_string(), l.password.text.clone());
                         if let Some(a) = &self.auth {
@@ -2767,7 +2767,7 @@ impl App {
             self.error("open a channel first");
             return;
         }
-        self.overlay = Overlay::Gifs(GifPicker { query: LineEdit::default(), results: vec![], sel: 0, status: "searching…".into(), dirty_at: Some(Instant::now() - Duration::from_secs(1)) });
+        self.overlay = Overlay::Gifs(GifPicker { query: LineEdit::default(), results: vec![], sel: 0, status: "searching...".into(), dirty_at: Some(Instant::now() - Duration::from_secs(1)) });
     }
 
     /// Next (or previous, `dir` = -1) value of a toggle / choice-like setting.
@@ -2945,7 +2945,7 @@ impl App {
                             let url = c.url.clone();
                             let ok = captcha::open_in_browser(&url, &self.env);
                             if let Overlay::Captcha(c) = &mut self.overlay {
-                                c.status = if ok { "Opened in your browser.".into() } else { "No graphical browser here — open the link elsewhere.".into() };
+                                c.status = if ok { "Opened in your browser.".into() } else { "No graphical browser here - open the link elsewhere.".into() };
                             }
                         }
                     }
@@ -2954,7 +2954,7 @@ impl App {
                             let url = c.url.clone();
                             let tool = captcha::copy_text(&url, &self.env);
                             if let Overlay::Captcha(c) = &mut self.overlay {
-                                c.status = format!("link copied ({})", tool.unwrap_or("no clipboard tool — copy it from the screen"));
+                                c.status = format!("link copied ({})", tool.unwrap_or("no clipboard tool - copy it from the screen"));
                             }
                         }
                     }
@@ -3001,7 +3001,7 @@ impl App {
                 KeyCode::Char('h') => {
                     match media::detect_graphics(&self.env) {
                         Some(p) => self.hq_request = Some((p.to_string(), 0, 0)),
-                        None => self.notify("this terminal has no graphics protocol (Kitty/iTerm2/Sixel) — half-blocks are the best it can do"),
+                        None => self.notify("this terminal has no graphics protocol (Kitty/iTerm2/Sixel) - half-blocks are the best it can do"),
                     }
                     self.overlay = Overlay::Viewer(v);
                 }
@@ -3016,7 +3016,7 @@ impl App {
                     } || captcha::open_in_browser(&v.media.url, &self.env);
                     if !opened {
                         let tool = captcha::copy_text(&v.media.url, &self.env);
-                        self.notify(format!("no graphical session — link {}: {}", if tool.is_some() { "copied" } else { "" }, v.media.url));
+                        self.notify(format!("no graphical session - link {}: {}", if tool.is_some() { "copied" } else { "" }, v.media.url));
                     }
                     self.overlay = Overlay::Viewer(v);
                 }

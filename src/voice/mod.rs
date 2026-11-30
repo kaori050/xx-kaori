@@ -1,11 +1,11 @@
 //! Voice channels.
 //!
 //! With the `voice` feature (default) XX Kaori really talks: the songbird driver handles
-//! Discord's voice protocol — voice WebSocket, UDP/RTP, Opus, transport encryption and the
-//! mandatory DAVE end-to-end encryption — and cpal captures the microphone and plays
+//! Discord's voice protocol - voice WebSocket, UDP/RTP, Opus, transport encryption and the
+//! mandatory DAVE end-to-end encryption - and cpal captures the microphone and plays
 //! everyone else (see `engine.rs`). Without the feature, or when the connection or the
 //! audio devices fail, the client stays in **monitoring mode**: joined, visible, with the
-//! live roster, but no audio — and it says so instead of crashing.
+//! live roster, but no audio - and it says so instead of crashing.
 
 // without the `voice` feature the audio pipeline is compiled (and tested) but unused
 #[cfg_attr(not(feature = "voice"), allow(dead_code))]
@@ -77,10 +77,10 @@ impl VoiceSession {
     }
     pub fn status(&self) -> String {
         match &self.link {
-            Link::Joining => "joining…".into(),
-            Link::Connecting => "connecting to the voice server…".into(),
+            Link::Joining => "joining...".into(),
+            Link::Connecting => "connecting to the voice server...".into(),
             Link::Connected => "connected · end-to-end encrypted (DAVE)".into(),
-            Link::Monitoring(why) => format!("monitoring mode — {why}"),
+            Link::Monitoring(why) => format!("monitoring mode - {why}"),
         }
     }
     /// Everything needed to open the voice connection, once both gateway events arrived.
@@ -205,7 +205,7 @@ impl Engine {
             self.test = None;
             if on {
                 if self.live() {
-                    return Err("you're in a call — the meter already shows your microphone".into());
+                    return Err("you're in a call - the meter already shows your microphone".into());
                 }
                 self.shared.take_notes();
                 self.test = Some(engine::AudioHandle::start(self.shared.clone(), input, "default", false));

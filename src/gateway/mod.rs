@@ -15,7 +15,7 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 pub enum GwEvent {
     Status(String),
     Dispatch(String, Value),
-    /// The token was rejected (close code 4004) — back to the login screen.
+    /// The token was rejected (close code 4004) - back to the login screen.
     AuthFailed,
 }
 

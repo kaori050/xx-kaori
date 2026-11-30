@@ -10,7 +10,7 @@ base_url = "https://discord.com/api/v10"
 # Gateway websocket (env: DISCORD_GATEWAY_URL). "auto" = ask base_url + "/gateway".
 gateway_url = "auto"
 # You normally log in on the login screen. A token here / in DISCORD_TOKEN overrides
-# the saved accounts — avoid storing it in plain files.
+# the saved accounts - avoid storing it in plain files.
 token = ""
 request_timeout = 15       # seconds
 
@@ -24,13 +24,13 @@ strict_api_only = true
 theme = "black"            # black | blue | green          (F2)
 density = "normal"         # normal | compact
 images = "auto"            # auto (real pixels via Kitty/Sixel/iTerm2, else colour blocks) | blocks | ascii | hide
-console_mode = "auto"      # auto | on | off — ASCII-only for plain Linux consoles
+console_mode = "auto"      # auto | on | off - ASCII-only for plain Linux consoles
 message_limit = 50         # messages fetched per channel (1..100)
 
 [fonts]
 # In-app typography (F10): default | bold-headers | nerd-icons | retro-ascii
 style = "default"
-# Font for your terminal emulator. XX Kaori can't set it itself — run
+# Font for your terminal emulator. XX Kaori can't set it itself - run
 # `xx-kaori --font-snippet` (or /termfont) to get a config snippet for your terminal.
 family = "JetBrainsMono Nerd Font"
 size = 13
@@ -67,7 +67,7 @@ helper_port = 0            # 0 = random; fix it (e.g. 8765) for `ssh -N -L 8765:
 # Real voice: Opus over UDP/RTP with Discord's DAVE end-to-end encryption.
 # Device names as Settings → Voice lists them; "none" = no microphone / no sound.
 activation = "voice"       # voice (voice activity) | ptt (hold T, or Ctrl+Space while typing)
-sensitivity = "medium"     # low | medium | high — how easily voice activity opens the mic
+sensitivity = "medium"     # low | medium | high - how easily voice activity opens the mic
 input = "default"
 output = "default"
 volume = 100               # volume of others, 0..200
@@ -76,7 +76,7 @@ volume = 100               # volume of others, 0..200
 bell = true                # terminal bell on mentions / DMs
 level = "mentions"         # all | mentions | off
 
-# «Terminal Nitro» — local, cosmetic perks. Only you see them; nothing is unlocked
+# «Terminal Nitro» - local, cosmetic perks. Only you see them; nothing is unlocked
 # server-side. Styles: static | blink | rainbow | pulse
 [perks]
 status = ":coffee: hacking in the terminal"

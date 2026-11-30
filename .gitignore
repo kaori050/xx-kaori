@@ -2,7 +2,7 @@
 /target
 **/*.rs.bk
 
-# Secrets and local state — never commit (copy the *.example files instead)
+# Secrets and local state - never commit (copy the *.example files instead)
 .env
 .env.*
 !.env.example

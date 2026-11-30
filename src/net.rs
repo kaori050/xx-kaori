@@ -19,7 +19,7 @@ use crate::media::{self, Decoded, cache};
 
 /// Pick the TLS crypto backend once, before any HTTPS / WSS connection.
 /// Our dependency tree enables both rustls backends (`ring` via songbird's reqwest,
-/// `aws-lc-rs` via ours), and rustls refuses to guess — it panics on the first handshake.
+/// `aws-lc-rs` via ours), and rustls refuses to guess - it panics on the first handshake.
 pub fn init_tls() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
@@ -64,7 +64,7 @@ pub struct Net {
 
 pub fn err_text(e: &ApiError) -> String {
     match e {
-        ApiError::Captcha { cancelled: true, action, .. } => format!("CAPTCHA cancelled — {action} was not done"),
+        ApiError::Captcha { cancelled: true, action, .. } => format!("CAPTCHA cancelled - {action} was not done"),
         other => other.to_string(),
     }
 }
@@ -410,8 +410,8 @@ fn login_error(e: &ApiError) -> String {
         }
     }
     match e {
-        ApiError::Captcha { cancelled: true, .. } => "CAPTCHA cancelled — press Log in to try again, or use token login".into(),
-        ApiError::Captcha { .. } => "Discord wants a CAPTCHA and it wasn't solved — try again or use token login".into(),
+        ApiError::Captcha { cancelled: true, .. } => "CAPTCHA cancelled - press Log in to try again, or use token login".into(),
+        ApiError::Captcha { .. } => "Discord wants a CAPTCHA and it wasn't solved - try again or use token login".into(),
         other => format!("login failed: {other}"),
     }
 }
@@ -419,7 +419,7 @@ fn login_error(e: &ApiError) -> String {
 pub fn clean_token(raw: &str) -> Result<String, String> {
     let t = raw.trim().trim_matches(|c| c == '"' || c == '\'');
     if t.starts_with("Bot ") || t.starts_with("Bearer ") {
-        return Err("that looks like a bot/OAuth token — XX Kaori logs into a user account".into());
+        return Err("that looks like a bot/OAuth token - XX Kaori logs into a user account".into());
     }
     if !(20..=200).contains(&t.len()) || !t.chars().all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c)) {
         return Err("that doesn't look like an account token".into());
@@ -463,8 +463,8 @@ impl Auth {
                 Ok(v) => match (v.get("token").and_then(|t| t.as_str()), v.get("ticket").and_then(|t| t.as_str())) {
                     (Some(token), _) => Self::finish(&rest, token).await,
                     (None, Some(ticket)) if v.get("totp").and_then(|t| t.as_bool()).unwrap_or(false) => AuthEvent::Mfa { ticket: ticket.into() },
-                    (None, Some(_)) => AuthEvent::Failed("this account uses SMS/WebAuthn 2FA, which XX Kaori can't do — use token login".into()),
-                    _ => AuthEvent::Failed("Discord wants extra verification — finish it in a browser, then use token login".into()),
+                    (None, Some(_)) => AuthEvent::Failed("this account uses SMS/WebAuthn 2FA, which XX Kaori can't do - use token login".into()),
+                    _ => AuthEvent::Failed("Discord wants extra verification - finish it in a browser, then use token login".into()),
                 },
                 Err(e) => AuthEvent::Failed(login_error(&e)),
             };
@@ -478,7 +478,7 @@ impl Auth {
             let ev = match rest.mfa_totp(&ticket, &code).await {
                 Ok(v) => match v.get("token").and_then(|t| t.as_str()) {
                     Some(token) => Self::finish(&rest, token).await,
-                    None => AuthEvent::Failed("2FA failed — try again or use token login".into()),
+                    None => AuthEvent::Failed("2FA failed - try again or use token login".into()),
                 },
                 Err(e) => AuthEvent::Failed(login_error(&e)),
             };

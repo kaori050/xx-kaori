@@ -1,4 +1,4 @@
-//! CAPTCHA challenges — *you* solve them, XX Kaori delivers the answer and retries.
+//! CAPTCHA challenges - *you* solve them, XX Kaori delivers the answer and retries.
 //!
 //! On `captcha_key` / `captcha_sitekey` / `captcha_service` / `captcha_rqdata` /
 //! `captcha_rqtoken` the REST layer asks the UI; the UI starts a one-time helper page
@@ -200,9 +200,9 @@ fn html_escape(s: &str) -> String {
 pub fn render_page(ch: &Challenge, action: &str) -> String {
     if !ch.renderable() {
         return format!(
-            "<!doctype html><html><head><meta charset=utf-8><title>XX Kaori — CAPTCHA</title></head>\
+            "<!doctype html><html><head><meta charset=utf-8><title>XX Kaori - CAPTCHA</title></head>\
              <body style='background:#0b1220;color:#dbeafe;font:16px system-ui;padding:3em'>\
-             <h1>XX Kaori — Discord wants a CAPTCHA</h1><p>The challenge type <code>{}</code> can't be shown \
+             <h1>XX Kaori - Discord wants a CAPTCHA</h1><p>The challenge type <code>{}</code> can't be shown \
              outside Discord's own website. Log in once at <a style='color:#5ab4ff' href='https://discord.com/login'>\
              discord.com/login</a>, then use token login in XX Kaori.</p></body></html>",
             html_escape(&ch.service)
@@ -212,14 +212,14 @@ pub fn render_page(ch: &Challenge, action: &str) -> String {
     let cfg = cfg.replace('<', "\\u003c").replace('>', "\\u003e").replace('&', "\\u0026");
     format!(
         r#"<!doctype html><html lang=en><head><meta charset=utf-8><meta name=referrer content=no-referrer>
-<title>XX Kaori — CAPTCHA</title>
+<title>XX Kaori - CAPTCHA</title>
 <style>body{{background:#0b1220;color:#dbeafe;font:16px/1.5 system-ui;display:flex;justify-content:center;padding:3em 1em}}
 main{{max-width:40em}}textarea{{width:100%;height:6em;background:#000;color:#9fe;border:1px solid #2a4a73}}
 .ok{{color:#4fd1c5}}.bad{{color:#f7768e}}small{{color:#6f8bb0}}</style>
 <script src="https://js.hcaptcha.com/1/api.js?render=explicit&onload=xk" async defer></script></head>
-<body><main><h1>XX Kaori — Discord wants a CAPTCHA</h1>
+<body><main><h1>XX Kaori - Discord wants a CAPTCHA</h1>
 <p>Action: <b>{action}</b>. Solve it below; the answer goes straight back to your XX Kaori window.</p>
-<div id=w></div><p id=s><small>loading hCaptcha…</small></p>
+<div id=w></div><p id=s><small>loading hCaptcha...</small></p>
 <p><small>No auto-send? Paste this token into the XX Kaori CAPTCHA dialog:</small></p>
 <textarea id=t readonly></textarea>
 <p><small>If hCaptcha says the site key is not valid for this domain, Discord restricts this challenge to
@@ -228,7 +228,7 @@ its own website: log in once at discord.com in a normal browser, then use token 
 function done(tok){{document.getElementById('t').value=tok;
 fetch(location.pathname+'/solve',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{token:tok}})}})
 .then(r=>r.ok?r.text():Promise.reject(r.status)).then(()=>{{const s=document.getElementById('s');s.className='ok';
-s.textContent='Done — go back to the terminal.';}}).catch(e=>{{const s=document.getElementById('s');s.className='bad';
+s.textContent='Done - go back to the terminal.';}}).catch(e=>{{const s=document.getElementById('s');s.className='bad';
 s.textContent='Could not reach XX Kaori ('+e+'); copy the token below.';}});}}
 function xk(){{const id=hcaptcha.render('w',{{sitekey:C.sitekey,theme:'dark',callback:done}});
 if(C.rqdata){{hcaptcha.setData(id,{{rqdata:C.rqdata}});}}document.getElementById('s').innerHTML='<small>solve it</small>';}}

@@ -2,7 +2,7 @@
 //!
 //! A TUI can't change the terminal's font, but it can change *what* it draws:
 //! symbols, letter case, border style, big pixel-font banners. The real font lives in the
-//! emulator's config — `snippet()` writes that for Kitty, Foot, Alacritty and friends.
+//! emulator's config - `snippet()` writes that for Kitty, Foot, Alacritty and friends.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

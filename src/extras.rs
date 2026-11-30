@@ -1,4 +1,4 @@
-//! Local perks: emoji shortcodes, badges ("Terminal Nitro" — cosmetic, local only),
+//! Local perks: emoji shortcodes, badges ("Terminal Nitro" - cosmetic, local only),
 //! bookmarks, search and mention detection.
 
 use std::path::PathBuf;
@@ -108,7 +108,7 @@ impl LocalState {
     }
 }
 
-/// `/find words from:name in:channel` — returns (from, in, terms) lower-cased.
+/// `/find words from:name in:channel` - returns (from, in, terms) lower-cased.
 pub fn parse_query(q: &str) -> (Option<String>, Option<String>, Vec<String>) {
     let (mut from, mut inn, mut terms) = (None, None, vec![]);
     for tok in q.split_whitespace() {

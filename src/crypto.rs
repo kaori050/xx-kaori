@@ -260,7 +260,7 @@ pub fn decode(content: &str, keys: &[String]) -> Option<Decoded> {
     Some(Decoded { mode, tag: format!("ENC:{tag}"), ok: true, text: sanitize(&text), prefix, note })
 }
 
-/// Parse `mode[:key] [key-if-xor] rest…` → (mode, key, rest)
+/// Parse `mode[:key] [key-if-xor] rest...` → (mode, key, rest)
 pub fn parse_spec(line: &str) -> Result<(&'static str, Option<String>, String), CryptError> {
     let line = line.trim();
     let (head, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));

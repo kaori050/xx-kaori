@@ -57,9 +57,9 @@ impl Account {
 pub fn mask_token(t: &str) -> String {
     let chars: Vec<char> = t.chars().collect();
     if chars.len() <= 12 {
-        return "…".into();
+        return "...".into();
     }
-    format!("{}…{}", chars[..4].iter().collect::<String>(), chars[chars.len() - 4..].iter().collect::<String>())
+    format!("{}...{}", chars[..4].iter().collect::<String>(), chars[chars.len() - 4..].iter().collect::<String>())
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -115,7 +115,7 @@ impl AccountStore {
                         s.accounts = f.accounts.into_iter().filter(|a| !a.token.is_empty()).collect();
                         s.active = f.active;
                     }
-                    Err(e) => s.error = Some(format!("accounts file unreadable ({e}) — please log in again")),
+                    Err(e) => s.error = Some(format!("accounts file unreadable ({e}) - please log in again")),
                 }
                 #[cfg(unix)]
                 {
@@ -130,7 +130,7 @@ impl AccountStore {
     }
 
     /// One-time import from the old Python version (`~/.local/share/xx-kaori/session.json`).
-    /// Tokens that were stored in the OS keyring can't be read here — those accounts just
+    /// Tokens that were stored in the OS keyring can't be read here - those accounts just
     /// need one more login. Returns how many accounts were imported.
     pub fn import_legacy(&mut self, legacy: &Path) -> usize {
         if !self.accounts.is_empty() || !legacy.is_file() {
@@ -298,6 +298,6 @@ mod tests {
         };
         assert_eq!(a.handle(), "@neo_matrix");
         assert_eq!(a.initials(), "NA");
-        assert_eq!(a.masked_token(), "abcd…qrst");
+        assert_eq!(a.masked_token(), "abcd...qrst");
     }
 }

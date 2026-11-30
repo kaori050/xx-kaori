@@ -1,4 +1,4 @@
-//! XX Kaori — your Discord account in the terminal.
+//! XX Kaori - your Discord account in the terminal.
 #![allow(clippy::result_large_err, clippy::large_enum_variant)]
 
 mod accounts;
@@ -40,9 +40,9 @@ use crate::extras::LocalState;
 use crate::net::AppEvent;
 
 #[derive(Parser, Debug)]
-#[command(name = "xx-kaori", version, about = "XX Kaori — your Discord account in the terminal (no telemetry)")]
+#[command(name = "xx-kaori", version, about = "XX Kaori - your Discord account in the terminal (no telemetry)")]
 struct Cli {
-    /// Offline demo: fake servers, DMs, voice, images — zero network access
+    /// Offline demo: fake servers, DMs, voice, images - zero network access
     #[arg(long)]
     demo: bool,
     /// Print the effective configuration (token redacted) and exit
@@ -97,7 +97,7 @@ fn restore_terminal() {
     let _ = disable_raw_mode();
 }
 
-/// Restores the terminal when dropped — also on early returns.
+/// Restores the terminal when dropped - also on early returns.
 struct TerminalGuard;
 
 impl Drop for TerminalGuard {
@@ -117,7 +117,7 @@ fn setup_terminal() -> std::io::Result<TerminalGuard> {
     Ok(guard)
 }
 
-/// Graphics protocol from the environment — no terminal query, so nothing ever reads stdin
+/// Graphics protocol from the environment - no terminal query, so nothing ever reads stdin
 /// behind the event loop's back. XX_KAORI_GRAPHICS=kitty|sixel|iterm2|off overrides.
 fn graphics_picker(env: &HashMap<String, String>) -> Option<ratatui_image::picker::Picker> {
     use ratatui_image::picker::{Picker, ProtocolType};
@@ -207,7 +207,7 @@ fn main() {
         println!("STRICT_API_ONLY    = {}", cfg.strict_api_only);
         println!("allowed hosts      = {}{}", cfg.api_host(), if cfg.gateway_auto() { " + gateway host announced by it".to_string() } else { format!(", {}", cfg.gateway_host()) });
         println!("media CDN          = {}", if cfg.media_enabled() { cfg.media_hosts.join(", ") } else { "off".into() });
-        println!("account            = {}", store.current().map(|a| format!("{} (id {}, token {})", a.handle(), a.user_id, a.masked_token())).unwrap_or_else(|| "not logged in — the login screen will open".into()));
+        println!("account            = {}", store.current().map(|a| format!("{} (id {}, token {})", a.handle(), a.user_id, a.masked_token())).unwrap_or_else(|| "not logged in - the login screen will open".into()));
         println!("saved accounts     = {} in {}", store.accounts.len(), accounts_path.display());
         println!("token override     = {}", if cfg.token.is_empty() { "none" } else { "DISCORD_TOKEN set" });
         println!("theme / font       = {} / {}", cfg.theme, cfg.font_style);
@@ -247,12 +247,12 @@ async fn run(mut app: App, mut rx: tokio::sync::mpsc::UnboundedReceiver<AppEvent
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         // a panic anywhere (also in a background task) ends the session: put the terminal
-        // back, show the message, exit — instead of a half-alive UI on a cooked terminal
+        // back, show the message, exit - instead of a half-alive UI on a cooked terminal
         let was_active = TERMINAL_ACTIVE.load(Ordering::SeqCst);
         restore_terminal();
         default_hook(info);
         if was_active {
-            eprintln!("xx-kaori crashed — please report the message above. Your terminal has been restored.");
+            eprintln!("xx-kaori crashed - please report the message above. Your terminal has been restored.");
             std::process::exit(101);
         }
     }));
@@ -314,7 +314,7 @@ async fn run(mut app: App, mut rx: tokio::sync::mpsc::UnboundedReceiver<AppEvent
                 let size = terminal.size().unwrap_or_default();
                 let esc = media::graphics_escape(&proto, &frame, size.width.saturating_sub(2), size.height.saturating_sub(3));
                 let _ = execute!(stdout(), DisableMouseCapture, LeaveAlternateScreen);
-                let _ = stdout().write_all(format!("\x1b[2J\x1b[H{esc}\r\n\r\n{} — press any key to go back", v.media.filename).as_bytes());
+                let _ = stdout().write_all(format!("\x1b[2J\x1b[H{esc}\r\n\r\n{} - press any key to go back", v.media.filename).as_bytes());
                 let _ = stdout().flush();
                 while let Some(Ok(ev)) = events.next().await {
                     if matches!(ev, Event::Key(_)) {

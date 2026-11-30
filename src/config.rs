@@ -191,7 +191,7 @@ impl Config {
         }
         match Url::parse(&self.api_base_url) {
             Ok(u) if matches!(u.scheme(), "http" | "https") && u.host_str().is_some() => {}
-            _ => return invalid(format!("API_BASE_URL={:?} is invalid; expected http(s)://host/…", self.api_base_url)),
+            _ => return invalid(format!("API_BASE_URL={:?} is invalid; expected http(s)://host/...", self.api_base_url)),
         }
         if !self.gateway_auto() {
             match Url::parse(&self.gateway_url) {
@@ -430,7 +430,7 @@ pub fn persist(path: &Path, section: &str, key: &str, value: toml_edit::Value) -
         text.parse().map_err(|e| ConfigError::Invalid(format!("{}: {e}", path.display())))?;
     if !doc.contains_table(section) {
         // A file with only comments keeps them as document "trailing" text, which toml_edit
-        // prints after the tables — move them in front of the first table we add.
+        // prints after the tables - move them in front of the first table we add.
         let only_comments = doc.as_table().is_empty();
         let lead = if only_comments { doc.trailing().as_str().unwrap_or("").to_string() } else { String::new() };
         doc[section] = toml_edit::table();

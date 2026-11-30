@@ -295,6 +295,7 @@ pub struct App {
     pub gfx: RefCell<HashMap<String, ratatui_image::protocol::Protocol>>,
     pub bar_sel: usize,
     pub members_scroll: usize,
+    pub help_scroll: usize,
     pub engine: Engine,
     pub audio_devices: Option<(Vec<String>, Vec<String>)>,
     /// the terminal reports key releases (true push-to-talk)
@@ -383,6 +384,7 @@ impl App {
             gfx: RefCell::new(HashMap::new()),
             bar_sel: 0,
             members_scroll: 0,
+            help_scroll: 0,
             engine: Engine::new(cfg.voice_volume, &cfg.voice_sensitivity),
             audio_devices: None,
             key_release: false,
@@ -390,14 +392,27 @@ impl App {
         }
     }
 
-    /// Theme + accent/border choices; the focused border gently "breathes".
+    /// Theme + accent/border choices (static: no animated colours, so frames are stable).
     pub fn palette(&self) -> Palette {
-        let mut p = theme::customized(&self.cfg.theme, &self.cfg.accent_color, &self.cfg.border_color);
-        if !self.console {
-            let phase = (self.tick as f32 * 0.21).sin() * 0.5 + 0.5;
-            p.border_focus = theme::mix(theme::mix(p.border, p.border_focus, 0.55), p.border_focus, phase);
-        }
-        p
+        theme::customized(&self.cfg.theme, &self.cfg.accent_color, &self.cfg.border_color)
+    }
+
+    /// Which screen is up — when it changes, the terminal is repainted from scratch.
+    pub fn screen_kind(&self) -> String {
+        let o = match &self.overlay {
+            Overlay::None => "main".to_string(),
+            Overlay::Help => "help".into(),
+            Overlay::Menu(m) => format!("menu:{}", m.title),
+            Overlay::Settings(s) => format!("settings:{}", s.tab),
+            Overlay::Accounts(_) => "accounts".into(),
+            Overlay::Captcha(_) => "captcha".into(),
+            Overlay::Viewer(v) => format!("viewer:{}", v.media.fetch_url),
+            Overlay::Files(_) => "files".into(),
+            Overlay::Gifs(_) => "gifs".into(),
+            Overlay::Prompt(_) => "prompt".into(),
+            Overlay::Voice(_) => "voice".into(),
+        };
+        format!("{}|{o}|{}", self.login.is_some(), self.active_channel.clone().unwrap_or_default())
     }
 
     /// Nick colour according to Settings → Colours → Nicknames.
@@ -1182,7 +1197,7 @@ impl App {
             }
             "logout" => self.overlay = Overlay::Menu(Menu {
                 title: "Log out? This also ends the session token on Discord.".into(),
-                items: vec![("⎋ Yes, log out".into(), Action::ConfirmLogout), ("Cancel".into(), Action::Noop)],
+                items: vec![("× Yes, log out".into(), Action::ConfirmLogout), ("Cancel".into(), Action::Noop)],
                 sel: 1,
             }),
             "login" => self.act(Action::AddAccount),
@@ -1294,7 +1309,7 @@ impl App {
             return;
         }
         hits.truncate(200);
-        self.overlay = Overlay::Menu(Menu { title: format!("⌕ {} match(es) for {q:?}", hits.len()), items: hits, sel: 0 });
+        self.overlay = Overlay::Menu(Menu { title: format!("{} match(es) for {q:?}", hits.len()), items: hits, sel: 0 });
     }
 
     // ------------------------------------------------------------------ message actions
@@ -1368,19 +1383,19 @@ impl App {
         let me = self.st.me_id();
         let own = m.author.id == me;
         let id = m.id.clone();
-        let mut items = vec![("↩ Reply".into(), Action::Msg("reply", id.clone()))];
+        let mut items = vec![("↳ Reply".into(), Action::Msg("reply", id.clone()))];
         if own {
             items.push(("✎ Edit".into(), Action::Msg("edit", id.clone())));
             items.push(("✕ Delete".into(), Action::Msg("delete", id.clone())));
         }
         let media = m.media();
         for (i, md) in media.iter().enumerate() {
-            items.push((format!("🖼 Open {} {}", if md.animated { "GIF" } else { "image" }, md.filename), Action::OpenMedia(id.clone(), i)));
+            items.push((format!("▣ Open {} {}", if md.animated { "GIF" } else { "image" }, md.filename), Action::OpenMedia(id.clone(), i)));
         }
-        items.push(("⧉ Copy text".into(), Action::Msg("copy", id.clone())));
+        items.push(("» Copy text".into(), Action::Msg("copy", id.clone())));
         match self.cipher.incoming(&m.content) {
-            Some(d) if !d.ok => items.push(("🔓 Decrypt with a key…".into(), Action::Msg("decrypt", id.clone()))),
-            None if own => items.push(("🔒 Encrypt this message…".into(), Action::Msg("encrypt", id.clone()))),
+            Some(d) if !d.ok => items.push(("» Decrypt with a key…".into(), Action::Msg("decrypt", id.clone()))),
+            None if own => items.push(("» Encrypt this message…".into(), Action::Msg("encrypt", id.clone()))),
             _ => {}
         }
         for e in ["🔥", "💀", "😂", "👍", "👀"] {
@@ -1389,7 +1404,7 @@ impl App {
         }
         let saved = self.local.is_saved(&id);
         items.push((if saved { "☆ Remove bookmark" } else { "★ Bookmark" }.into(), Action::Msg("bookmark", id.clone())));
-        items.push(("❝ Quote into input".into(), Action::Msg("quote", id)));
+        items.push(("» Quote into input".into(), Action::Msg("quote", id)));
         let title = format!("{}: {}", m.author.display(), m.body().chars().take(40).collect::<String>());
         self.overlay = Overlay::Menu(Menu { title, items, sel: 0 });
     }
@@ -1676,7 +1691,7 @@ impl App {
                 if let Some(v) = self.voice.as_mut() {
                     v.link = Link::Connected;
                     let name = v.channel_name.clone();
-                    self.notify(format!("🔊 connected to {name} — M mic · D sound · {}", if self.cfg.voice_activation == "ptt" { "hold T to talk" } else { "voice activity" }));
+                    self.notify(format!("connected to {name} — M mic · D sound · {}", if self.cfg.voice_activation == "ptt" { "hold T to talk" } else { "voice activity" }));
                 }
             }
             VoiceEvent::Info(t) => self.notify(t),
@@ -2469,7 +2484,8 @@ impl App {
                     v.pan = (0.0, 0.0);
                 }
             }
-            Overlay::Help | Overlay::Captcha(_) | Overlay::Prompt(_) | Overlay::None => {}
+            Overlay::Help => self.help_scroll = if up { self.help_scroll.saturating_sub(3) } else { (self.help_scroll + 3).min(60) },
+            Overlay::Captcha(_) | Overlay::Prompt(_) | Overlay::None => {}
             Overlay::Settings(s) if s.editing.is_some() => {}
             _ => self.overlay_key(key),
         }
@@ -2613,10 +2629,10 @@ impl App {
         let name = self.st.users.get(user_id).map(|u| format!("{} ({})", u.display(), u.handle())).unwrap_or_else(|| user_id.to_string());
         let mut items: Vec<(String, Action)> = vec![];
         if user_id != me {
-            items.push(("✉ Send a direct message".into(), Action::OpenDm(user_id.to_string())));
+            items.push(("» Send a direct message".into(), Action::OpenDm(user_id.to_string())));
             items.push(("@ Mention in the message box".into(), Action::Mention(user_id.to_string())));
         }
-        items.push(("⧉ Copy user ID".into(), Action::CopyText(user_id.to_string())));
+        items.push(("» Copy user ID".into(), Action::CopyText(user_id.to_string())));
         let status = self.st.status_of(user_id);
         self.overlay = Overlay::Menu(Menu { title: format!("{name} · {status}"), items, sel: 0 });
     }
@@ -2778,8 +2794,17 @@ impl App {
         match overlay {
             Overlay::None => {}
             Overlay::Help => {
+                match k.code {
+                    KeyCode::Up => self.help_scroll = self.help_scroll.saturating_sub(1),
+                    KeyCode::Down => self.help_scroll = (self.help_scroll + 1).min(60),
+                    KeyCode::PageUp => self.help_scroll = self.help_scroll.saturating_sub(10),
+                    KeyCode::PageDown => self.help_scroll = (self.help_scroll + 10).min(60),
+                    _ => {}
+                }
                 if !(esc || matches!(k.code, KeyCode::F(1) | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter)) {
                     self.overlay = Overlay::Help;
+                } else {
+                    self.help_scroll = 0;
                 }
             }
             Overlay::Menu(mut m) => match k.code {

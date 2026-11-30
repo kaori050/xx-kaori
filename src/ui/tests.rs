@@ -107,7 +107,7 @@ async fn keyboard_navigation_context_keys_and_viewer() {
     app.on_key(key(KeyCode::Enter));
     let Overlay::Menu(m) = &app.overlay else { panic!("menu") };
     let labels: Vec<&str> = m.items.iter().map(|(l, _)| l.as_str()).collect();
-    assert!(labels.contains(&"↩ Reply") && labels.iter().any(|l| l.starts_with("🖼 Open image")) && labels.contains(&"★ Bookmark"));
+    assert!(labels.contains(&"↳ Reply") && labels.iter().any(|l| l.starts_with("▣ Open image")) && labels.contains(&"★ Bookmark"));
     app.on_key(key(KeyCode::Esc));
     // older history: ↑ at the very top loads more
     for _ in 0..60 {
@@ -420,7 +420,7 @@ async fn mouse_top_bar_panels_messages_and_dialogs() {
     let Some(Hit::Message(i)) = app.hit_at(x, y) else { panic!() };
     assert_eq!((app.msg_sel, app.focus), (Some(i), Focus::Messages));
     mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, y);
-    assert!(matches!(&app.overlay, Overlay::Menu(m) if m.items.iter().any(|(l, _)| l == "↩ Reply")));
+    assert!(matches!(&app.overlay, Overlay::Menu(m) if m.items.iter().any(|(l, _)| l == "↳ Reply")));
     click(&mut app, |h| *h == Hit::Row(0)); // "Reply"
     assert!(app.reply_to.is_some() && app.focus == Focus::Input);
     app.reply_to = None;
@@ -625,6 +625,104 @@ async fn voice_server_handshake_and_fallback_without_audio() {
     assert!(app.voice.is_none() && !app.engine.live());
 }
 
+#[tokio::test]
+async fn hit_regions_follow_resizes_and_stay_on_screen() {
+    let (mut app, mut rx) = demo_app(None);
+    pump(&mut app, &mut rx).await;
+    for (w, h) in [(160, 45), (80, 24), (60, 20), (220, 60), (100, 30)] {
+        for ov in 0..4 {
+            app.overlay = Overlay::None;
+            match ov {
+                1 => app.open_settings_at(App::TAB_COLOURS),
+                2 => app.voice_menu(),
+                3 => app.overlay = Overlay::Help,
+                _ => {}
+            }
+            screen(&app, w, h);
+            for (r, hit) in app.hits.borrow().iter() {
+                assert!(r.x + r.width <= w && r.y + r.height <= h, "{hit:?} at {r:?} is off a {w}x{h} screen");
+            }
+        }
+        // every visible top-bar tab is clickable at this size and opens its screen
+        app.overlay = Overlay::None;
+        screen(&app, w, h);
+        let tabs: Vec<(u16, u16, usize)> = app.hits.borrow().iter().filter_map(|(r, h)| if let Hit::Tab(i) = h { Some((r.x, r.y, *i)) } else { None }).collect();
+        assert!(tabs.len() >= 5, "tabs visible at {w}x{h}");
+        for (x, y, i) in tabs {
+            app.overlay = Overlay::None;
+            screen(&app, w, h);
+            mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, y);
+            assert_eq!(app.active_tab(), i, "tab {i} at {w}x{h}");
+        }
+        app.overlay = Overlay::None;
+    }
+}
+
+#[tokio::test]
+async fn wheel_scrolls_whatever_is_under_the_cursor() {
+    let (mut app, mut rx) = demo_app(None);
+    pump(&mut app, &mut rx).await;
+    let at = |app: &App, pane: Pane| app.hits.borrow().iter().find(|(_, h)| *h == Hit::Pane(pane)).map(|(r, _)| (r.x + 2, r.y + 2)).unwrap();
+    screen(&app, 160, 45);
+    let (x, y) = at(&app, Pane::Channels);
+    let before = app.chan_sel;
+    mouse(&mut app, MouseEventKind::ScrollDown, x, y);
+    assert!(app.chan_sel > before && app.focus == Focus::Channels, "channel list scrolled");
+    screen(&app, 160, 45);
+    let (x, y) = at(&app, Pane::Guilds);
+    mouse(&mut app, MouseEventKind::ScrollDown, x, y);
+    assert_eq!(app.guild_sel, 2);
+    screen(&app, 160, 45);
+    let (x, y) = at(&app, Pane::Members);
+    mouse(&mut app, MouseEventKind::ScrollDown, x, y);
+    assert_eq!(app.members_scroll, 3);
+    screen(&app, 160, 45);
+    let (x, y) = at(&app, Pane::Chat);
+    mouse(&mut app, MouseEventKind::ScrollUp, x, y);
+    assert!(app.msg_sel.is_some() && app.focus == Focus::Messages, "chat scrolled up");
+    // dialogs: the wheel moves inside them
+    app.open_settings();
+    screen(&app, 160, 45);
+    mouse(&mut app, MouseEventKind::ScrollDown, 50, 10);
+    mouse(&mut app, MouseEventKind::ScrollDown, 50, 10);
+    assert!(matches!(&app.overlay, Overlay::Settings(s) if s.item == 2));
+    app.overlay = Overlay::Help;
+    mouse(&mut app, MouseEventKind::ScrollDown, 50, 10);
+    assert_eq!(app.help_scroll, 3);
+    let top = screen(&app, 100, 24);
+    app.help_scroll = 0;
+    assert_ne!(screen(&app, 100, 24), top, "help scrolls when it doesn't fit");
+}
+
+#[test]
+fn tidy_keeps_every_cell_as_wide_as_ratatui_thinks() {
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    let mut buf = Buffer::empty(Rect::new(0, 0, 20, 1));
+    buf.set_string(0, 0, "a\u{2764}\u{FE0F}b\u{1F44D}\u{1F3FD}c\u{1F468}\u{200D}\u{1F469}d", ratatui::style::Style::new());
+    crate::ui::draw::tidy(&mut buf);
+    let cells: Vec<&str> = (0..20).map(|x| buf[(x, 0)].symbol()).collect();
+    assert!(cells.iter().all(|c| !c.contains(['\u{FE0F}', '\u{200D}', '\u{1F3FD}'])), "{cells:?}");
+    assert_eq!(&cells[..4], &["a", "\u{2764}", " ", "b"], "heart: base char + the freed cell is blanked");
+    assert!(cells.contains(&"\u{1F44D}") && cells.contains(&"\u{1F468}"));
+}
+
+#[tokio::test]
+async fn login_fits_small_windows_and_palette_is_static() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let cfg = Config { console_mode: "off".into(), ..Config::default() };
+    let mut app = App::new(cfg, HashMap::new(), AccountStore::open(None), LocalState::open(None), tx, None);
+    app.show_login("bad token");
+    for (w, h) in [(60, 20), (80, 24), (120, 40)] {
+        let s = screen(&app, w, h);
+        assert!(s.contains("automates nothing"), "the ToS warning is complete at {w}x{h}:\n{s}");
+        assert!(s.contains("bad token"), "the status/error stays visible at {w}x{h}:\n{s}");
+    }
+    let p0 = app.palette();
+    app.tick = 7;
+    assert_eq!(app.palette(), p0, "no animated colours");
+}
+
 // ----------------------------------------------------------------------------- screenshots
 fn hex(c: ratatui::style::Color, default: &str) -> String {
     use ratatui::style::Color::*;
@@ -744,4 +842,39 @@ async fn screenshots() {
     let mut app = App::new(cfg, HashMap::new(), store, LocalState::open(None), tx, None);
     app.show_login("log in to your Discord account");
     std::fs::write("docs/login.svg", svg(&app, 130, 46)).unwrap();
+}
+
+/// `XXK_DUMP=dir cargo test dump_screens -- --ignored` writes text dumps of every screen/size.
+#[tokio::test]
+#[ignore]
+async fn dump_screens() {
+    let dir = std::env::var("XXK_DUMP").unwrap_or_else(|_| "target/screens".into());
+    std::fs::create_dir_all(&dir).unwrap();
+    let (mut app, mut rx) = demo_app(None);
+    pump(&mut app, &mut rx).await;
+    screen(&app, 160, 45);
+    wait(&mut app, &mut rx, 300).await;
+    let lounge = app.st.channel("112").cloned().unwrap();
+    app.open_channel(&lounge);
+    pump(&mut app, &mut rx).await;
+    let msg = app.messages().iter().find(|m| m.author.username == "carol").cloned().unwrap();
+    for (w, h) in [(60, 20), (80, 24), (100, 30), (120, 40), (220, 60)] {
+        for ov in 0..11 {
+            app.overlay = Overlay::None;
+            match ov {
+                1 => app.overlay = Overlay::Help,
+                2 => app.overlay = Overlay::Accounts(0),
+                3..=8 => app.open_settings_at(ov - 3),
+                9 => app.voice_menu(),
+                10 => app.open_media(&msg, 0),
+                _ => {}
+            }
+            std::fs::write(format!("{dir}/{w}x{h}-{ov}.txt"), screen(&app, w, h)).unwrap();
+        }
+    }
+    app.overlay = Overlay::None;
+    app.show_login("log in");
+    for (w, h) in [(60, 20), (80, 24), (120, 40)] {
+        std::fs::write(format!("{dir}/{w}x{h}-login.txt"), screen(&app, w, h)).unwrap();
+    }
 }

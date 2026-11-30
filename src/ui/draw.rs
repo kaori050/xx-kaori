@@ -7,6 +7,7 @@ use crossterm::event::KeyCode;
 use crossterm::event::KeyCode as K;
 use image::{DynamicImage, RgbImage};
 use ratatui::Frame;
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Constraint, Layout, Margin, Rect, Size};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -83,7 +84,7 @@ pub fn wrap(spans: Vec<Span<'static>>, width: usize, indent: usize) -> Vec<Line<
     for span in spans {
         let style = span.style;
         let mut buf = String::new();
-        for ch in span.content.chars() {
+        for ch in span.content.chars().flat_map(|c| if c == '\t' { vec![' '; 4] } else { vec![c] }) {
             if ch == '\n' {
                 if !buf.is_empty()
                     && let Some(l) = lines.last_mut() {
@@ -126,15 +127,13 @@ fn badge_spans(app: &App, p: &Palette) -> Vec<Span<'static>> {
     let mut out = vec![];
     for (i, b) in app.cfg.badges.iter().enumerate() {
         let label = if app.ascii() { format!("[{b}]") } else { format!(" {b} ") };
+        // static colours (no per-frame animation — it only made the screen flicker)
         let style = match extras::badge_style(b) {
             "rainbow" if !app.console => {
-                let (r, g, bl) = extras::hsv(app.tick as f64 * 0.02 + i as f64 * 0.3, 0.55, 0.95);
+                let (r, g, bl) = extras::hsv(0.08 + i as f64 * 0.3, 0.55, 0.95);
                 Style::new().fg(Color::Black).bg(Color::Rgb(r, g, bl)).add_modifier(Modifier::BOLD)
             }
-            "pulse" if !app.console => {
-                let on = (app.tick / 5).is_multiple_of(2);
-                Style::new().fg(p.bg).bg(if on { p.accent } else { p.accent2 }).add_modifier(Modifier::BOLD)
-            }
+            "pulse" if !app.console => Style::new().fg(p.bg).bg(p.accent2).add_modifier(Modifier::BOLD),
             _ => Style::new().fg(p.bg).bg(p.accent).add_modifier(Modifier::BOLD),
         };
         out.push(Span::raw(" "));
@@ -247,6 +246,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     if let Some(l) = &app.login {
         draw_login(f, app, l, area);
         draw_overlay(f, app, area);
+        tidy(f.buffer_mut());
         return;
     }
     let dock_h = if app.voice.is_some() { 3 } else { 2 };
@@ -284,6 +284,35 @@ pub fn draw(f: &mut Frame, app: &App) {
     }
     draw_dock(f, app, rows[2]);
     draw_overlay(f, app, area);
+    tidy(f.buffer_mut());
+}
+
+/// Characters that make terminals and ratatui disagree about how wide a cell is:
+/// emoji variation selectors, zero-width joiners, keycaps, skin tones, tag sequences.
+fn is_width_modifier(c: char) -> bool {
+    matches!(c, '\u{FE0E}' | '\u{FE0F}' | '\u{200D}' | '\u{20E3}' | '\u{1F3FB}'..='\u{1F3FF}' | '\u{E0020}'..='\u{E007F}')
+}
+
+/// Last pass over the frame: reduce such clusters to their base character, so every cell is
+/// exactly as wide as ratatui thinks. Otherwise one emoji shifts the rest of the line and
+/// leaves stale text behind after the next redraw.
+pub fn tidy(buf: &mut Buffer) {
+    let area = buf.area;
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            let sym = buf[(x, y)].symbol();
+            if sym.chars().count() < 2 || !sym.chars().any(is_width_modifier) {
+                continue;
+            }
+            let old_w = UnicodeWidthStr::width(sym);
+            let base: String = sym.chars().take(1).collect();
+            let new_w = UnicodeWidthStr::width(base.as_str());
+            buf[(x, y)].set_symbol(&base);
+            if old_w > new_w && x + 1 < area.right() {
+                buf[(x + 1, y)].set_symbol(" ");
+            }
+        }
+    }
 }
 
 /// Logo · account chip · tabs · live status. Every part is clickable.
@@ -329,7 +358,7 @@ fn draw_topbar(f: &mut Frame, app: &App, area: Rect) {
     let mut right: Vec<(Span<'static>, Option<Hit>)> = vec![];
     if let Some(v) = &app.voice {
         let speaking = app.engine.shared.transmitting();
-        let icon = if app.ascii() { "VC" } else if speaking { "🎙" } else { "🔊" };
+        let icon = if app.ascii() { "VC" } else if speaking { "◉" } else { "♪" };
         right.push((Span::styled(format!(" {icon} {} ", v.channel_name), Style::new().fg(if speaking { p.bg } else { p.success }).bg(if speaking { p.success } else { p.panel }).add_modifier(Modifier::BOLD)), Some(Hit::Tab(1))));
     }
     if area.width >= 150 {
@@ -570,7 +599,7 @@ fn message_lines(app: &App, m: &Message, width: usize, prev: Option<&Message>) -
                     Some(e) => format!("      [{kind} unavailable: {} — click opens the link]", e.chars().take(50).collect::<String>()),
                     None => {
                         app.wanted_media.borrow_mut().push(md.fetch_url.clone());
-                        format!("      ⏳ loading {kind}…")
+                        format!("      … loading {kind}")
                     }
                 };
                 out.push(Line::from(Span::styled(text, Style::new().fg(p.muted))));
@@ -775,7 +804,7 @@ fn draw_members(f: &mut Frame, app: &App, area: Rect) {
             s.push(Span::styled(" BOT", Style::new().fg(p.accent).add_modifier(Modifier::BOLD)));
         }
         if speaking {
-            s.push(Span::styled(if app.ascii() { " (talking)" } else { " 🔊" }, Style::new().fg(p.success)));
+            s.push(Span::styled(if app.ascii() { " (talking)" } else { " ◉" }, Style::new().fg(p.success)));
         }
         if m.status == "idle" || m.status == "dnd" {
             s.push(Span::styled(format!(" ({})", m.status), Style::new().fg(p.muted)));
@@ -827,13 +856,13 @@ fn voice_controls(app: &App, p: &Palette) -> Vec<(Span<'static>, Option<Hit>)> {
     let mut out = vec![
         (Span::styled(" VOICE ", Style::new().fg(p.bg).bg(if v.link == Link::Connected { p.success } else { p.warning }).add_modifier(Modifier::BOLD)), Some(Hit::Tab(1))),
         (Span::styled(format!(" {} ", v.channel_name), Style::new().fg(p.text).add_modifier(Modifier::BOLD)), Some(Hit::Tab(1))),
-        btn(format!("{} Mic {}", if ascii { "" } else { "🎙" }, if v.self_mute { "off" } else { "on" }), !v.self_mute, Hit::VoiceBtn("mute")),
+        btn(format!("Mic {}", if v.self_mute { "off" } else { "on" }), !v.self_mute, Hit::VoiceBtn("mute")),
         (Span::raw(" "), None),
-        btn(format!("{} Sound {}", if ascii { "" } else { "🔊" }, if v.self_deaf { "off" } else { "on" }), !v.self_deaf, Hit::VoiceBtn("deaf")),
+        btn(format!("Sound {}", if v.self_deaf { "off" } else { "on" }), !v.self_deaf, Hit::VoiceBtn("deaf")),
         (Span::raw(" "), None),
         btn(if v.ptt { "Push-to-talk (T)".into() } else { "Voice activity".to_string() }, false, Hit::VoiceBtn("ptt")),
         (Span::raw(" "), None),
-        (Span::styled(" ⎋ Leave ", Style::new().fg(p.bg).bg(p.error).add_modifier(Modifier::BOLD)), Some(Hit::VoiceBtn("leave"))),
+        (Span::styled(" × Leave ", Style::new().fg(p.bg).bg(p.error).add_modifier(Modifier::BOLD)), Some(Hit::VoiceBtn("leave"))),
     ];
     let talking = sh.transmitting();
     out.push((Span::styled(format!("  mic {} ", meter(sh.mic_level(), 10, ascii)), Style::new().fg(if talking { p.success } else { p.muted })), None));
@@ -842,7 +871,7 @@ fn voice_controls(app: &App, p: &Palette) -> Vec<(Span<'static>, Option<Hit>)> {
     }
     let speakers: Vec<String> = app.st.roster.in_channel(&v.channel_id).iter().filter(|s| sh.is_speaking(&s.user_id)).map(|s| s.name.clone()).collect();
     if !speakers.is_empty() {
-        out.push((Span::styled(format!(" 🔊 {}", speakers.join(", ")), Style::new().fg(p.success)), None));
+        out.push((Span::styled(format!(" ◉ {}", speakers.join(", ")), Style::new().fg(p.success)), None));
     } else {
         out.push((Span::styled(format!(" {}", v.status()), Style::new().fg(p.muted)), None));
     }
@@ -905,21 +934,30 @@ fn draw_login(f: &mut Frame, app: &App, l: &crate::app::Login, area: Rect) {
             f.render_widget(Paragraph::new(lines).alignment(Alignment::Center), Rect { x: area.x, y, width: area.width, height: 5 });
         }
     }
-    let h = 20 + saved.len().min(6) as u16;
+    let h = 22 + saved.len().min(6) as u16 + if area.width < 90 { 2 } else { 0 };
     let r = centered(area, 92, h);
     let b = block(&p, &font, "XX Kaori — log in to your Discord account".into(), true);
     let inner = b.inner(r).inner(Margin::new(2, 1));
     f.render_widget(Clear, r);
     f.render_widget(b, r);
     let mut y = inner.y;
+    let bottom = inner.y + inner.height;
+    // never draw below the dialog's frame, however small the window is
     let line = |f: &mut Frame, y: &mut u16, text: Line| {
-        f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), Rect { x: inner.x, y: *y, width: inner.width, height: 1 });
+        if *y < bottom {
+            f.render_widget(Paragraph::new(text), Rect { x: inner.x, y: *y, width: inner.width, height: 1 });
+        }
         *y += 1;
     };
     line(f, &mut y, Line::from(Span::styled(format!("API: {}", app.cfg.api_base_url), Style::new().fg(p.muted))));
-    let warn = "⚠ Third-party clients for user accounts are against Discord's Terms of Service; Discord may lock or terminate the account. XX Kaori doesn't disguise itself and automates nothing.";
-    f.render_widget(Paragraph::new(Span::styled(warn, Style::new().fg(p.warning))).wrap(Wrap { trim: true }), Rect { x: inner.x, y, width: inner.width, height: 2 });
-    y += 3;
+    let warn = "! Third-party clients for user accounts are against Discord's Terms of Service; Discord may lock or terminate the account. XX Kaori doesn't disguise itself and automates nothing.";
+    // as many rows as the warning needs at this width — it must never be cut off
+    let warn_lines = wrap(vec![Span::styled(warn, Style::new().fg(p.warning))], inner.width as usize, 0);
+    let wh = warn_lines.len() as u16;
+    if y + wh <= bottom {
+        f.render_widget(Paragraph::new(warn_lines), Rect { x: inner.x, y, width: inner.width, height: wh });
+    }
+    y += wh + 1;
     if !saved.is_empty() {
         line(f, &mut y, Line::from(Span::styled("Saved accounts — Enter to continue", Style::new().fg(p.text).add_modifier(Modifier::BOLD))));
         for (i, a) in saved.iter().take(6).enumerate() {
@@ -936,11 +974,13 @@ fn draw_login(f: &mut Frame, app: &App, l: &crate::app::Login, area: Rect) {
     let mut cursor: Option<(u16, u16)> = None;
     let mut put = |f: &mut Frame, y: &mut u16, label: &str, title: &str, e: &crate::ui::input::LineEdit, focused: bool, mask: bool| {
         line(f, y, Line::from(Span::styled(title.to_string(), Style::new().fg(p.text).add_modifier(Modifier::BOLD))));
-        let (para, cur) = field(&p, label, e.view(w as usize - 2, mask), focused);
+        let (para, cur) = field(&p, label, e.view((w as usize).saturating_sub(2), mask), focused);
         let rect = Rect { x: inner.x, y: *y, width: w, height: 1 };
-        f.render_widget(para, rect);
-        if let Some(c) = cur {
-            cursor = Some((rect.x + c, rect.y));
+        if *y < bottom {
+            f.render_widget(para, rect);
+            if let Some(c) = cur {
+                cursor = Some((rect.x + c, rect.y));
+            }
         }
         *y += 2;
     };
@@ -952,9 +992,17 @@ fn draw_login(f: &mut Frame, app: &App, l: &crate::app::Login, area: Rect) {
         put(f, &mut y, "6-digit code or 8-char backup code — Enter", "2FA code", &l.mfa, l.field == 4, false);
     }
     let st = if l.error { Style::new().fg(p.error).add_modifier(Modifier::BOLD) } else { Style::new().fg(p.accent2) };
-    f.render_widget(Paragraph::new(Span::styled(if l.busy { format!("⏳ {}", l.status) } else { l.status.clone() }, st)).wrap(Wrap { trim: true }), Rect { x: inner.x, y, width: w, height: 2 });
-    let hint = Line::from(hint_spans(&p, &[("Tab/↑↓", "Field"), ("Enter", "Submit"), ("F2", "Theme"), ("Ctrl+Q", "Quit")]));
-    f.render_widget(Paragraph::new(hint), Rect { x: inner.x, y: r.y + r.height - 2, width: w, height: 1 });
+    // status (errors!) beats the key hints when the window is too short for both
+    let hint_y = (r.y + r.height).saturating_sub(2);
+    let status = Span::styled(if l.busy { format!("… {}", l.status) } else { l.status.clone() }, st);
+    if y < hint_y {
+        let h = (hint_y - y).min(2);
+        f.render_widget(Paragraph::new(status).wrap(Wrap { trim: true }), Rect { x: inner.x, y, width: w, height: h });
+        let hint = Line::from(hint_spans(&p, &[("Tab/↑↓", "Field"), ("Enter", "Submit"), ("F2", "Theme"), ("Ctrl+Q", "Quit")]));
+        f.render_widget(Paragraph::new(hint), Rect { x: inner.x, y: hint_y, width: w, height: 1 });
+    } else {
+        f.render_widget(Paragraph::new(status), Rect { x: inner.x, y: hint_y, width: w, height: 1 });
+    }
     if let Some(c) = cursor
         && matches!(app.overlay, Overlay::None) {
             f.set_cursor_position(c);
@@ -998,15 +1046,23 @@ fn draw_overlay(f: &mut Frame, app: &App, area: Rect) {
                 ("Mouse", "click servers/channels/messages/members · right-click a message for actions · wheel scrolls / zooms images"),
                 ("Push-to-talk", "hold T (Ctrl+Space while typing) · Settings → Voice picks devices"),
             ];
-            let inner = popup(f, app, area, 110, (HELP_KEYS.len() + extra.len()) as u16 + 6, "Help — keys, mouse & commands (Esc closes)".into());
+            let inner = popup(f, app, area, 110, (HELP_KEYS.len() + extra.len()) as u16 + 6, "Help — keys, mouse & commands (wheel/↑↓ scroll · Esc closes)".into());
+            let kw = (inner.width as usize / 3).clamp(12, 30);
             let mut lines: Vec<Line> = extra
                 .iter()
                 .chain(HELP_KEYS.iter())
-                .map(|(k, d)| Line::from(vec![Span::styled(format!("{k:<30}"), Style::new().fg(p.accent).add_modifier(Modifier::BOLD)), Span::styled(d.to_string(), Style::new().fg(p.text))]))
+                .flat_map(|(k, d)| {
+                    // key column on the left, description wrapped under it with an indent
+                    let key: String = k.chars().take(kw).collect();
+                    let mut l = wrap(vec![Span::styled(format!("{key:<kw$} "), Style::new().fg(p.accent).add_modifier(Modifier::BOLD)), Span::styled(d.to_string(), Style::new().fg(p.text))], inner.width as usize, kw + 1);
+                    l.truncate(3);
+                    l
+                })
                 .collect();
             lines.push(Line::default());
             lines.push(Line::from(Span::styled("Local perks (badges, status, bookmarks) are cosmetic and only visible to you.", Style::new().fg(p.muted))));
-            f.render_widget(Paragraph::new(lines), inner);
+            let skip = app.help_scroll.min(lines.len().saturating_sub(inner.height as usize));
+            f.render_widget(Paragraph::new(lines.into_iter().skip(skip).collect::<Vec<_>>()), inner);
         }
         Overlay::Menu(m) => {
             let inner = popup(f, app, area, 84, m.items.len().min(18) as u16 + 4, m.title.clone());
@@ -1033,10 +1089,12 @@ fn draw_overlay(f: &mut Frame, app: &App, area: Rect) {
             let (t, cur) = c.token.view(inner.width as usize - 2, false);
             lines.push(Line::from(Span::styled(format!(" {t} "), Style::new().fg(p.select_fg).bg(p.select_bg))));
             lines.push(Line::default());
-            let y_input = inner.y + lines.len() as u16 - 2;
+            let y_input = (inner.y + lines.len() as u16).saturating_sub(2);
             f.render_widget(Paragraph::new(lines.clone()).wrap(Wrap { trim: false }), inner);
             row(f, app, Rect { y: inner.y + inner.height.saturating_sub(1), height: 1, ..inner }, hint_items(&p, &[("Enter", "Submit token", Some(K::Enter)), ("F3", "Open in browser", Some(K::F(3))), ("F4", "Copy link", Some(K::F(4))), ("Esc", "Cancel action", Some(K::Esc))]));
-            f.set_cursor_position((inner.x + 1 + cur as u16, y_input));
+            if y_input < inner.y + inner.height.saturating_sub(1) {
+                f.set_cursor_position((inner.x + 1 + cur as u16, y_input));
+            }
         }
         Overlay::Viewer(v) => draw_viewer(f, app, area, v),
         Overlay::Files(fp) => {
@@ -1046,7 +1104,7 @@ fn draw_overlay(f: &mut Frame, app: &App, area: Rect) {
             let (t, _) = fp.path.view(rows[0].width as usize, false);
             f.render_widget(Paragraph::new(Span::styled(if fp.typing { format!("path: {t}") } else { "P or / types a path · ← parent folder · click twice opens".into() }, Style::new().fg(if fp.typing { p.select_fg } else { p.muted }).bg(if fp.typing { p.select_bg } else { p.panel }))), rows[0]);
             let cols = Layout::horizontal([Constraint::Min(30), Constraint::Length(34)]).split(rows[1]);
-            let items: Vec<String> = fp.entries.iter().map(|(n, d)| if *d { format!("📁 {n}/") } else { format!("🖼 {n}") }).collect();
+            let items: Vec<String> = fp.entries.iter().map(|(n, d)| if *d { format!("▸ {n}/") } else { format!("  {n}") }).collect();
             if items.is_empty() {
                 f.render_widget(Paragraph::new(Span::styled("no images or folders here", Style::new().fg(p.muted))), cols[0]);
             } else {
@@ -1066,7 +1124,7 @@ fn draw_overlay(f: &mut Frame, app: &App, area: Rect) {
                         if app.media.error(&key).is_none() {
                             app.wanted_media.borrow_mut().push(key);
                         }
-                        f.render_widget(Paragraph::new(Span::styled("  ⏳ preview…", Style::new().fg(p.muted))), cols[1]);
+                        f.render_widget(Paragraph::new(Span::styled("  … preview", Style::new().fg(p.muted))), cols[1]);
                     }
                 }
             }
@@ -1094,7 +1152,7 @@ fn draw_overlay(f: &mut Frame, app: &App, area: Rect) {
                             if app.media.error(prev).is_none() {
                                 app.wanted_media.borrow_mut().push(prev.clone());
                             }
-                            f.render_widget(Paragraph::new(Span::styled("⏳ preview…", Style::new().fg(p.muted))), cols[1]);
+                            f.render_widget(Paragraph::new(Span::styled("… preview", Style::new().fg(p.muted))), cols[1]);
                         }
                     }
                 }
@@ -1157,8 +1215,12 @@ fn draw_voice_panel(f: &mut Frame, app: &App, area: Rect, sel: usize) {
     let inner = popup(f, app, area, 100, chans.len().min(10) as u16 + 16, "Voice".into());
     let sh = &app.engine.shared;
     let mut y = inner.y;
+    // leave the last row for the key hints; never draw outside the dialog
+    let bottom = (inner.y + inner.height).saturating_sub(1);
     let line = |f: &mut Frame, y: &mut u16, l: Line| {
-        f.render_widget(Paragraph::new(l), Rect { x: inner.x, y: *y, width: inner.width, height: 1 });
+        if *y < bottom {
+            f.render_widget(Paragraph::new(l), Rect { x: inner.x, y: *y, width: inner.width, height: 1 });
+        }
         *y += 1;
     };
     match &app.voice {
@@ -1169,7 +1231,7 @@ fn draw_voice_panel(f: &mut Frame, app: &App, area: Rect, sel: usize) {
                 _ => p.accent2,
             };
             line(f, &mut y, Line::from(vec![
-                Span::styled(format!("{} {}", if app.ascii() { "~" } else { "🔊" }, v.channel_name), Style::new().fg(p.text).add_modifier(Modifier::BOLD)),
+                Span::styled(format!("{} {}", if app.ascii() { "~" } else { "♪" }, v.channel_name), Style::new().fg(p.text).add_modifier(Modifier::BOLD)),
                 Span::styled(format!("  · {}", app.guild_name(&v.guild_id)), Style::new().fg(p.muted)),
             ]));
             line(f, &mut y, Line::from(Span::styled(v.status(), Style::new().fg(color))));
@@ -1185,7 +1247,9 @@ fn draw_voice_panel(f: &mut Frame, app: &App, area: Rect, sel: usize) {
             ]));
             line(f, &mut y, Line::from(vec![Span::styled("out  ", Style::new().fg(p.muted)), Span::styled(meter(sh.out_level(), 24, app.ascii()), Style::new().fg(p.accent2))]));
             y += 1;
-            row(f, app, Rect { x: inner.x, y, width: inner.width, height: 1 }, voice_controls(app, &p).into_iter().skip(2).take(7).collect());
+            if y < bottom {
+                row(f, app, Rect { x: inner.x, y, width: inner.width, height: 1 }, voice_controls(app, &p).into_iter().skip(2).take(7).collect());
+            }
             y += 2;
             line(f, &mut y, Line::from(Span::styled("In this channel", Style::new().fg(p.muted).add_modifier(Modifier::BOLD))));
             let people = app.st.roster.in_channel(&v.channel_id);
@@ -1213,10 +1277,10 @@ fn draw_voice_panel(f: &mut Frame, app: &App, area: Rect, sel: usize) {
             format!("♪ {} · {}{}{}", c.label(), app.guild_name(&c.guild()), if n > 0 { format!("  ({n})") } else { String::new() }, if here { "  ◀ you" } else { "" })
         })
         .collect();
-    let lh = (inner.y + inner.height).saturating_sub(y + 1);
+    let lh = bottom.saturating_sub(y);
     if items.is_empty() {
         line(f, &mut y, Line::from(Span::styled("  no voice channels on your servers", Style::new().fg(p.muted))));
-    } else {
+    } else if lh > 0 {
         list(f, app, Rect { x: inner.x, y, width: inner.width, height: lh }, &items, sel);
     }
     row(f, app, Rect { y: inner.y + inner.height.saturating_sub(1), height: 1, ..inner }, hint_items(&p, &[("M", "Mic", Some(K::Char('m'))), ("D", "Sound", Some(K::Char('d'))), ("P", "VA/PTT", Some(K::Char('p'))), ("T", "Talk", None), ("L", "Leave", Some(K::Char('l'))), ("S", "Devices", Some(K::Char('s'))), ("Esc", "Close", Some(K::Esc))]));
@@ -1240,7 +1304,7 @@ fn draw_settings(f: &mut Frame, app: &App, area: Rect, s: &crate::app::Settings)
     // tab strip
     let mut tl: Vec<(Span<'static>, Option<Hit>)> = vec![];
     for (i, (name, _)) in tabs.iter().enumerate() {
-        let st = if i == s.tab { Style::new().fg(p.bg).bg(p.accent).add_modifier(Modifier::BOLD) } else { Style::new().fg(p.muted).bg(p.select_bg) };
+        let st = if i == s.tab { Style::new().fg(p.bg).bg(p.accent).add_modifier(Modifier::BOLD) } else { Style::new().fg(p.text).bg(p.select_bg) };
         tl.push((Span::styled(format!(" {name} "), st), Some(Hit::SettingsTab(i))));
         tl.push((Span::raw(" "), None));
     }
@@ -1255,7 +1319,7 @@ fn draw_settings(f: &mut Frame, app: &App, area: Rect, s: &crate::app::Settings)
         (body, None)
     };
     let ascii = app.ascii();
-    let label_w = 34usize;
+    let label_w = (left.width as usize / 3).clamp(14, 34);
     for (i, it) in tabs[s.tab].1.iter().enumerate() {
         let y = left.y + i as u16 * 2;
         if y >= left.y + left.height {
@@ -1264,7 +1328,8 @@ fn draw_settings(f: &mut Frame, app: &App, area: Rect, s: &crate::app::Settings)
         let cur = app.setting_value(it.key);
         let selected = i == s.item;
         let label_st = if selected { Style::new().fg(p.select_fg).bg(p.select_bg).add_modifier(Modifier::BOLD) } else { Style::new().fg(p.text) };
-        let mut items: Vec<(Span<'static>, Option<Hit>)> = vec![(Span::styled(format!("{} {:<w$}", if selected { "▸" } else { " " }, it.label, w = label_w), label_st), Some(Hit::SettingItem(i)))];
+        let label: String = if it.label.chars().count() > label_w { it.label.chars().take(label_w.saturating_sub(1)).chain(std::iter::once('…')).collect() } else { it.label.to_string() };
+        let mut items: Vec<(Span<'static>, Option<Hit>)> = vec![(Span::styled(format!("{} {:<w$}", if selected { "▸" } else { " " }, label, w = label_w), label_st), Some(Hit::SettingItem(i)))];
         let opts = it.kind.options(app.audio_devices.as_ref());
         match &it.kind {
             SettingKind::Choice(_) => {
@@ -1341,7 +1406,7 @@ fn draw_settings(f: &mut Frame, app: &App, area: Rect, s: &crate::app::Settings)
             draw_colour_preview(f, app, rp);
         }
     }
-    row(f, app, Rect { x: inner.x, y: inner.y + inner.height.saturating_sub(1), width: inner.width, height: 1 }, hint_items(&p, &[("←→", "Tabs", Some(K::Right)), ("↑↓/wheel", "Move", None), ("Enter/click", "Change", Some(K::Enter)), ("⌫", "Back", Some(K::Backspace)), ("Esc", "Close", Some(K::Esc))]));
+    row(f, app, Rect { x: inner.x, y: inner.y + inner.height.saturating_sub(1), width: inner.width, height: 1 }, hint_items(&p, &[("←→", "Tabs", Some(K::Right)), ("↑↓/wheel", "Move", None), ("Enter/click", "Change", Some(K::Enter)), ("Bksp", "Back", Some(K::Backspace)), ("Esc", "Close", Some(K::Esc))]));
 }
 
 /// A mini chat drawn with the current palette — instant preview of colour choices.
@@ -1383,7 +1448,7 @@ fn draw_viewer(f: &mut Frame, app: &App, area: Rect, v: &crate::app::Viewer) {
         f.render_widget(Paragraph::new(lines), r);
     }
     let d = &v.decoded;
-    let state = if d.animated() { format!("  frame {}/{} {}", v.frame + 1, d.frames.len(), if v.playing { "▶ playing" } else { "⏸ paused" }) } else { String::new() };
+    let state = if d.animated() { format!("  frame {}/{} {}", v.frame + 1, d.frames.len(), if v.playing { "▶ playing" } else { "‖ paused" }) } else { String::new() };
     let mode = if real { "real pixels" } else if app.graphics() && playing_gif { "blocks while playing — pause for full quality" } else { "colour blocks" };
     let info = Line::from(Span::styled(format!("{}  {}×{} {}{state}  ·  zoom {:.1}×  ·  {mode}", v.media.filename, d.width, d.height, d.format.to_uppercase(), v.zoom), Style::new().fg(p.text)));
     f.render_widget(Paragraph::new(info).alignment(Alignment::Center), Rect { height: 1, ..rows[1] });

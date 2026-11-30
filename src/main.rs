@@ -21,9 +21,11 @@ use std::io::{Write, stdout};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use clap::Parser;
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, EventStream, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, Event, EventStream, KeyboardEnhancementFlags, MouseEventKind, PopKeyboardEnhancementFlags,
     PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
@@ -72,10 +74,68 @@ struct Cli {
     logout: bool,
 }
 
+/// Mouse reporting: button presses/releases + wheel (1000), drags (1002), SGR coordinates (1006,
+/// works beyond column 223). No any-motion tracking (1003): it floods the input with events
+/// on every mouse move and some terminals then drop clicks.
+const MOUSE_ON: &[u8] = b"\x1b[?1000h\x1b[?1002h\x1b[?1006h";
+
+static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static KEYBOARD_PUSHED: AtomicBool = AtomicBool::new(false);
+
+/// Put the terminal back the way we found it. Safe to call more than once (exit, panic, signal).
 fn restore_terminal() {
-    let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
+    if !TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    let mut out = stdout();
+    if KEYBOARD_PUSHED.swap(false, Ordering::SeqCst) {
+        let _ = execute!(out, PopKeyboardEnhancementFlags);
+    }
+    // DisableMouseCapture turns off every mouse mode (1000/1002/1003/1015/1006), whatever was on
+    let _ = execute!(out, DisableMouseCapture, DisableBracketedPaste, LeaveAlternateScreen, crossterm::cursor::Show);
+    let _ = out.flush();
     let _ = disable_raw_mode();
-    let _ = execute!(stdout(), LeaveAlternateScreen, DisableBracketedPaste, DisableMouseCapture, crossterm::cursor::Show);
+}
+
+/// Restores the terminal when dropped — also on early returns.
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        restore_terminal();
+    }
+}
+
+fn setup_terminal() -> std::io::Result<TerminalGuard> {
+    enable_raw_mode()?;
+    TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
+    let guard = TerminalGuard;
+    let mut out = stdout();
+    execute!(out, EnterAlternateScreen, EnableBracketedPaste)?;
+    out.write_all(MOUSE_ON)?;
+    out.flush()?;
+    Ok(guard)
+}
+
+/// Graphics protocol from the environment — no terminal query, so nothing ever reads stdin
+/// behind the event loop's back. XX_KAORI_GRAPHICS=kitty|sixel|iterm2|off overrides.
+fn graphics_picker(env: &HashMap<String, String>) -> Option<ratatui_image::picker::Picker> {
+    use ratatui_image::picker::{Picker, ProtocolType};
+    let proto = match media::detect_graphics(env)? {
+        "kitty" => ProtocolType::Kitty,
+        "sixel" => ProtocolType::Sixel,
+        _ => ProtocolType::Iterm2,
+    };
+    let font = crossterm::terminal::window_size()
+        .ok()
+        .filter(|w| w.width > 0 && w.height > 0 && w.columns > 0 && w.rows > 0)
+        .map(|w| ((w.width / w.columns).max(1), (w.height / w.rows).max(1)))
+        .unwrap_or((10, 20));
+    // deliberately not `from_query_stdio`: its reader thread can outlive a timeout and eat input
+    #[allow(deprecated)]
+    let mut p = Picker::from_fontsize(ratatui_image::FontSize::new(font.0, font.1));
+    p.set_protocol_type(proto);
+    Some(p)
 }
 
 fn main() {
@@ -188,10 +248,14 @@ async fn run(mut app: App, mut rx: tokio::sync::mpsc::UnboundedReceiver<AppEvent
         restore_terminal();
         default_hook(info);
     }));
-    if let Err(e) = enable_raw_mode().and_then(|_| execute!(stdout(), EnterAlternateScreen, EnableBracketedPaste, EnableMouseCapture)) {
-        eprintln!("xx-kaori: this terminal can't run a TUI: {e}");
-        return 1;
-    }
+    let _guard = match setup_terminal() {
+        Ok(g) => g,
+        Err(e) => {
+            restore_terminal();
+            eprintln!("xx-kaori: this terminal can't run a TUI: {e}");
+            return 1;
+        }
+    };
     let mut terminal = match Terminal::new(CrosstermBackend::new(stdout())) {
         Ok(t) => t,
         Err(e) => {
@@ -200,24 +264,30 @@ async fn run(mut app: App, mut rx: tokio::sync::mpsc::UnboundedReceiver<AppEvent
             return 1;
         }
     };
-    // first frame right away; then ask the terminal what it can do (graphics, key releases)
-    let _ = terminal.draw(|f| ui::draw::draw(f, &app));
-    // Real graphics (Kitty / Sixel / iTerm2) if the terminal answers the query; else half-blocks.
-    // Must run before we start reading terminal events.
     if !app.console && app.cfg.images == "auto" {
-        let opts = ratatui_image::picker::cap_parser::QueryStdioOptions { timeout: Duration::from_millis(600), ..Default::default() };
-        app.picker = ratatui_image::picker::Picker::from_query_stdio_with_options(opts).ok();
+        app.picker = graphics_picker(&app.env);
     }
-    // Key-release events (true push-to-talk) where the terminal supports them (kitty protocol).
+    // Key-release events (true push-to-talk) where the terminal supports the kitty keyboard
+    // protocol. crossterm keeps any other input that arrives meanwhile in its own queue.
     if crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false)
         && execute!(stdout(), PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::REPORT_EVENT_TYPES | KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)).is_ok() {
+            KEYBOARD_PUSHED.store(true, Ordering::SeqCst);
             app.key_release = true;
         }
+    let mut signals = Signals::new();
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     let mut dirty = true;
+    let mut last_screen = String::new();
     loop {
         if dirty {
+            let screen = app.screen_kind();
+            if screen != last_screen {
+                if app.picker.is_some() {
+                    let _ = terminal.clear();
+                }
+                last_screen = screen;
+            }
             if terminal.draw(|f| ui::draw::draw(f, &app)).is_err() {
                 break;
             }
@@ -235,7 +305,7 @@ async fn run(mut app: App, mut rx: tokio::sync::mpsc::UnboundedReceiver<AppEvent
                 let frame = v.decoded.frames[v.frame % v.decoded.frames.len()].clone();
                 let size = terminal.size().unwrap_or_default();
                 let esc = media::graphics_escape(&proto, &frame, size.width.saturating_sub(2), size.height.saturating_sub(3));
-                let _ = execute!(stdout(), LeaveAlternateScreen);
+                let _ = execute!(stdout(), DisableMouseCapture, LeaveAlternateScreen);
                 let _ = stdout().write_all(format!("\x1b[2J\x1b[H{esc}\r\n\r\n{} — press any key to go back", v.media.filename).as_bytes());
                 let _ = stdout().flush();
                 while let Some(Ok(ev)) = events.next().await {
@@ -244,6 +314,7 @@ async fn run(mut app: App, mut rx: tokio::sync::mpsc::UnboundedReceiver<AppEvent
                     }
                 }
                 let _ = execute!(stdout(), EnterAlternateScreen);
+                let _ = stdout().write_all(MOUSE_ON).and_then(|_| stdout().flush());
                 let _ = terminal.clear();
                 dirty = true;
             }
@@ -255,10 +326,16 @@ async fn run(mut app: App, mut rx: tokio::sync::mpsc::UnboundedReceiver<AppEvent
                     Some(Ok(Event::Key(k))) => app.on_key_event(k),
                     Some(Ok(Event::Paste(text))) => app.on_paste(&text),
                     Some(Ok(Event::Mouse(m))) => {
-                        if matches!(m.kind, crossterm::event::MouseEventKind::Moved | crossterm::event::MouseEventKind::Drag(_)) {
+                        if matches!(m.kind, MouseEventKind::Moved | MouseEventKind::Drag(_) | MouseEventKind::Up(_)) {
                             continue;
                         }
                         app.on_mouse(m);
+                    }
+                    Some(Ok(Event::Resize(_, _))) => {
+                        // full repaint: nothing stale from the old geometry survives
+                        let _ = terminal.autoresize();
+                        let _ = terminal.clear();
+                        app.gfx.borrow_mut().clear();
                     }
                     Some(Ok(_)) => {}
                     Some(Err(_)) | None => break,
@@ -274,12 +351,13 @@ async fn run(mut app: App, mut rx: tokio::sync::mpsc::UnboundedReceiver<AppEvent
                 }
                 dirty = true;
             }
+            _ = signals.next() => app.quit = true,
             _ = tick.tick() => {
                 app.on_tick();
-                // animations / typing expiry / clock: redraw a few times per second;
-                // live meters (voice, mic test) want ~10 fps
-                let live_audio = app.voice.is_some() || app.engine.testing();
-                if app.tick.is_multiple_of(3) || live_audio || matches!(app.overlay, Overlay::Viewer(_)) { dirty = true; }
+                // no decorative animation: redraw for live data only (voice meters, a playing GIF),
+                // plus once a second so notices / typing indicators expire on time
+                let live = app.voice.is_some() || app.engine.testing() || matches!(&app.overlay, Overlay::Viewer(v) if v.playing && v.decoded.animated());
+                if live || app.tick.is_multiple_of(10) { dirty = true; }
             }
         }
     }
@@ -289,4 +367,64 @@ async fn run(mut app: App, mut rx: tokio::sync::mpsc::UnboundedReceiver<AppEvent
     }
     restore_terminal();
     0
+}
+
+/// SIGTERM / SIGHUP / SIGINT from outside (kill, closed window) → clean exit, terminal restored.
+struct Signals {
+    #[cfg(unix)]
+    list: Vec<tokio::signal::unix::Signal>,
+}
+
+impl Signals {
+    fn new() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let list = [SignalKind::terminate(), SignalKind::hangup(), SignalKind::interrupt()].into_iter().filter_map(|k| signal(k).ok()).collect();
+            Self { list }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+    async fn next(&mut self) {
+        #[cfg(unix)]
+        {
+            if self.list.is_empty() {
+                return std::future::pending().await;
+            }
+            let futs = self.list.iter_mut().map(|s| Box::pin(s.recv()));
+            let _ = futures_util::future::select_all(futs).await;
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mouse_modes_and_idempotent_restore() {
+        let on = String::from_utf8_lossy(MOUSE_ON);
+        assert!(on.contains("?1000h") && on.contains("?1002h") && on.contains("?1006h"));
+        assert!(!on.contains("?1003h"), "no any-motion flood");
+        // not active → restoring is a no-op, any number of times
+        restore_terminal();
+        restore_terminal();
+        assert!(!TERMINAL_ACTIVE.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn graphics_come_from_the_environment_only() {
+        let env = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<HashMap<_, _>>();
+        assert!(graphics_picker(&env(&[("TERM", "xterm-256color")])).is_none(), "plain terminal → half-blocks, no query");
+        let p = graphics_picker(&env(&[("TERM", "xterm-kitty")])).unwrap();
+        assert_eq!(p.protocol_type(), ratatui_image::picker::ProtocolType::Kitty);
+        assert!(graphics_picker(&env(&[("TERM", "xterm-kitty"), ("XX_KAORI_GRAPHICS", "off")])).is_none());
+    }
 }
